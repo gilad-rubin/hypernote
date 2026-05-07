@@ -10,7 +10,6 @@ Read these first:
 - [Module Map](module-map.md)
 - [Testing and Verification](testing-and-verification.md)
 - [Release Process](release.md)
-- [VS Code Extension Notes](vscode-extension.md)
 
 Releases: see [Release Process](release.md). Always via PR — release-prep
 commits go through review like feature work. Workflow lives at
