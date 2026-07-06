@@ -34,8 +34,10 @@ Commands often append contextual hints. In human mode they appear as `hint:` lin
   - run all code cells in notebook order
 - `restart PATH`
   - restart the notebook runtime
+  - idempotent when no runtime was ever opened: stopping a non-existent runtime is a no-op, then a fresh kernel is ensured
 - `restart-run-all PATH`
   - restart, then run all code cells
+  - same never-opened-runtime idempotence as `restart`
 - `interrupt PATH`
   - interrupt active execution
 - `status PATH`
