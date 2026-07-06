@@ -40,6 +40,7 @@ cell. If exact empty state matters, create the notebook with
 - `snapshot()`
 - `status(full=False)`
 - `diff(snapshot=..., full=False)`
+- `to_dict()` (equivalent to `status(full=True).to_dict()`)
 
 ### `CellCollection`
 
@@ -60,6 +61,7 @@ cell. If exact empty state matters, create the notebook with
 - `delete()`
 - `clear_outputs()`
 - `run()`
+- `to_dict()`
 
 ### `Runtime`
 
@@ -70,10 +72,14 @@ cell. If exact empty state matters, create the notebook with
 - `kernel_name`
 - `ensure()`
 - `stop()`
+- `to_dict()`
 
 `Runtime` reflects live notebook-scoped control-plane state. It is not durable across runtime stop or server restart.
 `Runtime.ensure()` reopens against the notebook's current metadata kernelspec unless the caller
 explicitly requests another kernel.
+`Runtime.stop()` (and therefore `Notebook.restart()`) is idempotent when there is no runtime to
+stop: calling it on a notebook whose kernel was never opened brings up a fresh kernel instead of
+raising.
 
 ### `Job`
 
@@ -83,6 +89,7 @@ explicitly requests another kernel.
 - `wait()`
 - `refresh()`
 - `send_stdin(...)`
+- `to_dict()`
 
 `Job` is a live coordination handle backed by Hypernote's in-memory ledger. It is intended for current execution flow and recent status, not long-term history.
 `Job.wait(timeout=...)` raises `ExecutionTimeoutError` with the job id, last known status, and
