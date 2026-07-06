@@ -77,9 +77,10 @@ cell. If exact empty state matters, create the notebook with
 `Runtime` reflects live notebook-scoped control-plane state. It is not durable across runtime stop or server restart.
 `Runtime.ensure()` reopens against the notebook's current metadata kernelspec unless the caller
 explicitly requests another kernel.
-`Runtime.stop()` (and therefore `Notebook.restart()`) is idempotent when there is no runtime to
-stop: calling it on a notebook whose kernel was never opened brings up a fresh kernel instead of
-raising.
+`Runtime.stop()` is idempotent when there is no runtime to stop: on a notebook whose kernel was
+never opened it is a pure no-op (returns the runtime without raising). `Notebook.restart()`
+therefore works on such a notebook — its stop step no-ops and its subsequent ensure step brings
+up the fresh kernel.
 
 ### `Job`
 
