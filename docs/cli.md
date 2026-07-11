@@ -6,10 +6,16 @@ Hypernote's CLI is agent-first:
 - TTY: concise human-readable progress
 - non-TTY: compact final JSON by default
 - explicit streaming only with `--watch` or `--stream-json`
+- JSON payloads larger than 2 MiB spill to `tmp/hypernote-output-*.json` and
+  print a bounded pointer; pass global `--no-output-limit` before the
+  subcommand only when direct unbounded stdout is intentional
 
 The CLI is a thin client. It requires a running Hypernote-enabled JupyterLab server.
 Its summary-first read surfaces are backed by SDK observation helpers, so CLI
 output and SDK previews use the same truncation and focused-read behavior.
+Default `status` and `cat` summaries are computed by the server before HTTP
+serialization; large raw outputs do not cross the network merely to produce a
+preview.
 
 Commands often append contextual hints. In human mode they appear as `hint:` lines; in JSON mode they are included in a `hints` array.
 
@@ -118,7 +124,8 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
 
 - prefer `status` when you want notebook health, counts, runtime state, or a filtered subset of cells
 - prefer `cat` when you want to inspect cells, outputs, or a single cell by id
-- use `--full` only when you need the full source and output text; otherwise leave truncation in place
+- use `--full` when you need full source; use `--full-output` when raw output
+  text must cross the HTTP and stdout boundaries
 - use `--failed` and `--query` to narrow `status` results instead of parsing the full notebook
 - use `--output` or `--tail-output` when you only need the latest output text from one cell
 - for substantial cell results, use `cat --output CELL_ID --brief --full-output`
@@ -128,6 +135,8 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
   saved files to literally see the plot, or `cat --mime CELL_ID` for the raw
   MIME bundle JSON
 - compact JSON reads may include snapshot tokens and recovery hints for follow-up commands unless `--brief` is used
+- summarized rich outputs include `data_sizes` character counts by MIME type,
+  so a large `text/html` or image payload is visible before an explicit raw read
 
 ## Command intent
 

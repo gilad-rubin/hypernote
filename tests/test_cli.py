@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,11 +14,11 @@ from click.testing import CliRunner
 from hypernote import CellStatus, CellType, ChangeKind, JobStatus, RuntimeStatus
 from hypernote.cli import main as cli_main
 from hypernote.cli.main import cli
-from hypernote.sdk import _normalize_preview_text, _output_text
+from hypernote.observation import normalize_preview_text, output_text, summarize_output
 
 
 def _fake_output_text(output: dict, *, preserve_lines: bool = False) -> str:
-    return _normalize_preview_text(_output_text(output), preserve_lines=preserve_lines)
+    return normalize_preview_text(output_text(output), preserve_lines=preserve_lines)
 
 
 class FakeJob:
@@ -233,52 +234,15 @@ class FakeCellStatus:
         *,
         full_source: bool = False,
         include_outputs: bool = False,
-        full_output: bool = False,  # noqa: ARG002
+        full_output: bool = False,
         max_output_chars: int = 400,
     ) -> dict:
-        entry = {
-            "id": self.id,
-            "type": self.type.value,
-            "execution_count": self.execution_count,
-            "output_count": len(self.outputs),
-            "has_error_output": self.has_error_output(),
-            "source_preview": self.source[:120] + ("…" if len(self.source) > 120 else ""),
-        }
-        if len(self.source) > 120:
-            entry["source_truncated"] = True
-            entry["source_total_chars"] = len(self.source)
-            entry["source_hint"] = "truncated, use --full to see complete source"
-        if full_source:
-            entry["source"] = self.source
-        if self.outputs:
-            text = _fake_output_text(self.outputs[-1])
-            preview = text[:max_output_chars] + ("…" if len(text) > max_output_chars else "")
-            entry["output_preview"] = preview
-            if len(text) > max_output_chars:
-                entry["output_truncated"] = True
-                entry["output_total_chars"] = len(text)
-                entry["output_hint"] = (
-                    f"truncated, {len(text)} chars total; "
-                    "use --full-output to see complete text"
-                )
-        if include_outputs:
-            summarized = []
-            for output in self.outputs:
-                text = _fake_output_text(output)
-                item = {"output_type": output.get("output_type", "unknown"), "text": text}
-                if len(text) > max_output_chars:
-                    item["text"] = text[:max_output_chars] + "…"
-                    item["truncated"] = True
-                    item["total_chars"] = len(text)
-                    item["hint"] = (
-                        f"truncated, {len(text)} chars total; "
-                        "use --full-output to see complete text"
-                    )
-                if isinstance(output.get("data"), dict):
-                    item["data_keys"] = sorted(output["data"].keys())
-                summarized.append(item)
-            entry["outputs"] = summarized
-        return entry
+        return self._real_cell_status().compact_dict(
+            full_source=full_source,
+            include_outputs=include_outputs,
+            full_output=full_output,
+            max_output_chars=max_output_chars,
+        )
 
     def _real_cell_status(self) -> CellStatus:
         return CellStatus(
@@ -304,33 +268,18 @@ class FakeCellStatus:
         self,
         *,
         max_chars: int = 400,
-        full_output: bool = False,  # noqa: ARG002
+        full_output: bool = False,
         tail: bool = False,
     ) -> dict:
-        outputs = []
-        for output in self.outputs:
-            text = _fake_output_text(output, preserve_lines=True)
-            item = {"output_type": output.get("output_type", "unknown"), "text": text}
-            if len(text) > max_chars:
-                item["text"] = text[:max_chars] + "…"
-                item["truncated"] = True
-                item["total_chars"] = len(text)
-                item["hint"] = (
-                    f"truncated, {len(text)} chars total; "
-                    "use --full-output to see complete text"
-                )
-            outputs.append(item)
-        payload = {"cell_id": self.id, "output_count": len(outputs), "outputs": outputs}
-        if tail and outputs:
-            payload["tail_output"] = outputs[-1]["text"]
-            if outputs[-1].get("truncated"):
-                payload["tail_output_truncated"] = True
-                payload["tail_output_total_chars"] = outputs[-1]["total_chars"]
-        return payload
+        return self._real_cell_status().output_payload(
+            max_chars=max_chars,
+            full_output=full_output,
+            tail=tail,
+        )
 
 
 class FakeNotebookStatus:
-    def __init__(self, notebook: "FakeNotebook", *, diff: bool = False):
+    def __init__(self, notebook: "FakeNotebook", *, diff: bool = False, full: bool = False):
         self.notebook_path = notebook.path
         self.summary = f"{notebook.path} · {'diff' if diff else 'status'}"
         self.current = SimpleNamespace(token="snap-123")
@@ -340,7 +289,14 @@ class FakeNotebookStatus:
                 id=cell_id,
                 type=CellType(notebook._cells[cell_id]["cell_type"]),
                 source=notebook._cells[cell_id]["source"],
-                outputs=tuple(notebook._cells[cell_id]["outputs"]),
+                outputs=(
+                    tuple(notebook._cells[cell_id]["outputs"])
+                    if full
+                    else tuple(
+                        summarize_output(output, max_chars=400, preserve_lines=True)
+                        for output in notebook._cells[cell_id]["outputs"]
+                    )
+                ),
                 execution_count=notebook._cells[cell_id]["execution_count"],
                 change_kinds=((ChangeKind.ADDED,) if diff else ()),
             )
@@ -494,12 +450,12 @@ class FakeNotebook:
     def interrupt(self) -> None:
         self.interrupted = True
 
-    def status(self, *, full: bool = False) -> FakeNotebookStatus:  # noqa: ARG002
+    def status(self, *, full: bool = False) -> FakeNotebookStatus:
         self.status_full_args.append(full)
-        return FakeNotebookStatus(self, diff=False)
+        return FakeNotebookStatus(self, diff=False, full=full)
 
     def diff(self, *, snapshot, full: bool = False) -> FakeNotebookStatus:  # noqa: ARG002
-        return FakeNotebookStatus(self, diff=True)
+        return FakeNotebookStatus(self, diff=True, full=full)
 
 
 @pytest.fixture
@@ -602,6 +558,80 @@ def test_ix_non_tty_returns_compact_json_by_default(runner, fake_notebooks, monk
     assert payload["inserted_cells"][0]["id"] == "cell-1"
     assert any("hypernote cat demo.ipynb" in hint for hint in payload["hints"])
     assert any("hypernote status demo.ipynb" in hint for hint in payload["hints"])
+
+
+def test_json_output_ceiling_spills_large_payload_to_disposable_file(
+    runner,
+    fake_notebooks,
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
+    monkeypatch.chdir(tmp_path)
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.next_job_transitions.append(
+        [
+            {
+                "status": JobStatus.SUCCEEDED,
+                "outputs": {
+                    "cell-1": [{"output_type": "stream", "name": "stdout", "text": "x" * 5_000}]
+                },
+                "execution_counts": {"cell-1": 1},
+            }
+        ]
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--output-limit-bytes", "300", "ix", "demo.ipynb", "-s", "print('x' * 5000)"],
+    )
+
+    assert result.exit_code == 0
+    envelope = json.loads(result.output)
+    assert envelope["output_limited"] is True
+    assert envelope["output_bytes"] > 5_000
+    spilled = Path(envelope["output_file"])
+    assert spilled.exists()
+    full_payload = json.loads(spilled.read_text())
+    assert full_payload["inserted_cells"][0]["outputs"][0]["text"] == "x" * 5_000
+
+
+def test_no_output_limit_is_explicit_escape_hatch(
+    runner,
+    fake_notebooks,
+    monkeypatch,
+):
+    monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.next_job_transitions.append(
+        [
+            {
+                "status": JobStatus.SUCCEEDED,
+                "outputs": {
+                    "cell-1": [{"output_type": "stream", "name": "stdout", "text": "x" * 1_000}]
+                },
+                "execution_counts": {"cell-1": 1},
+            }
+        ]
+    )
+
+    result = runner.invoke(
+        cli,
+        [
+            "--output-limit-bytes",
+            "300",
+            "--no-output-limit",
+            "ix",
+            "demo.ipynb",
+            "-s",
+            "print('x' * 1000)",
+        ],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["command"] == "ix"
+    assert payload["inserted_cells"][0]["outputs"][0]["text"] == "x" * 1_000
 
 
 def test_ix_brief_returns_low_noise_json(runner, fake_notebooks, monkeypatch):
@@ -756,9 +786,7 @@ def test_exec_brief_no_wait_marks_cell_outputs_not_current(
             {
                 "status": JobStatus.SUCCEEDED,
                 "outputs": {
-                    "code-1": [
-                        {"output_type": "stream", "name": "stdout", "text": "new value\n"}
-                    ]
+                    "code-1": [{"output_type": "stream", "name": "stdout", "text": "new value\n"}]
                 },
                 "execution_counts": {"code-1": 2},
             }
@@ -836,6 +864,21 @@ def test_ix_stream_json_emits_events(runner, fake_notebooks, monkeypatch):
     assert "job_started" in event_names
     assert "output_delta" in event_names
     assert "job_completed" in event_names
+
+
+def test_stream_deltas_normalize_list_form_text():
+    previous = ({"output_type": "stream", "name": "stdout", "text": ["one\n"]},)
+    current = (
+        {
+            "output_type": "stream",
+            "name": "stdout",
+            "text": ["one\n", "two\n"],
+        },
+    )
+
+    assert cli_main._output_deltas(previous, current) == [
+        {"output_type": "stream", "name": "stdout", "text": "two\n"}
+    ]
 
 
 def test_create_empty_removes_default_cells_on_new_notebook(runner, fake_notebooks, monkeypatch):
@@ -1288,6 +1331,7 @@ def test_status_returns_summary_first_payload_with_hints_and_truncation(
     assert "use --full" in cell["source_hint"]
     assert "use --full-output" in cell["output_hint"]
     assert any("hypernote cat demo.ipynb" in hint for hint in payload["hints"])
+    assert nb.status_full_args == [False]
 
 
 def test_status_brief_omits_snapshot_and_hints(runner, fake_notebooks, monkeypatch):
@@ -1334,6 +1378,7 @@ def test_cat_defaults_to_compact_cells_and_truncates_outputs(runner, fake_notebo
     assert output["total_chars"] == 500
     assert "use --full-output" in output["hint"]
     assert any("hypernote status demo.ipynb" in hint for hint in payload["hints"])
+    assert nb.status_full_args == [False]
 
 
 def test_home_without_subcommand_returns_live_state_payload(runner, monkeypatch, tmp_path):
@@ -1471,6 +1516,30 @@ def test_cat_output_brief_keeps_output_without_summary_or_hints(
     assert payload["outputs"][0]["text"] == "hello\n"
     assert "summary" not in payload
     assert "hints" not in payload
+    assert nb.status_full_args == [False]
+
+
+def test_cat_full_output_returns_large_ansi_text_without_name_error(
+    runner,
+    fake_notebooks,
+    monkeypatch,
+):
+    monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    cell = nb.cells.insert_code("render_large_template()", id="template-cell")
+    raw_text = "\x1b[32m" + ("rendered-line\n" * 100) + "\x1b[0m"
+    nb._cells[cell.id]["outputs"] = [{"output_type": "stream", "name": "stdout", "text": raw_text}]
+
+    result = runner.invoke(
+        cli,
+        ["cat", "demo.ipynb", "--output", "template-cell", "--full-output"],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    output = payload["outputs"][0]
+    assert output["text"] == "rendered-line\n" * 100
+    assert "truncated" not in output
 
 
 def test_cat_tail_output_payload_surfaces_tail_truncation_metadata(
@@ -1481,9 +1550,7 @@ def test_cat_tail_output_payload_surfaces_tail_truncation_metadata(
     monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
     nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
     cell = nb.cells.insert_code("print('hello')", id="code-1")
-    nb._cells[cell.id]["outputs"] = [
-        {"output_type": "stream", "name": "stdout", "text": "x" * 500}
-    ]
+    nb._cells[cell.id]["outputs"] = [{"output_type": "stream", "name": "stdout", "text": "x" * 500}]
 
     result = runner.invoke(cli, ["cat", "demo.ipynb", "--tail-output", "code-1"])
 
@@ -1930,13 +1997,8 @@ def test_setup_serve_launches_jupyterlab_with_browser_by_default(
     assert "--ServerApp.ip=127.0.0.1" in cmd
     assert "--ServerApp.port=8899" in cmd
     assert f"--ServerApp.root_dir={tmp_path.resolve()}" in cmd
-    assert (
-        f"--ServerApp.jpserver_extensions={cli_main.HYPERNOTE_EXTENSION_FLAGS}" in cmd
-    )
-    assert (
-        "--YDocExtension.ystore_class=jupyter_server_ydoc.stores.TempFileYStore"
-        in cmd
-    )
+    assert f"--ServerApp.jpserver_extensions={cli_main.HYPERNOTE_EXTENSION_FLAGS}" in cmd
+    assert "--YDocExtension.ystore_class=jupyter_server_ydoc.stores.TempFileYStore" in cmd
     assert captured["cwd"] == str(tmp_path.resolve())
     assert captured["check"] is False
 
