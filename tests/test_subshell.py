@@ -160,9 +160,7 @@ async def test_kernel_info_unblocked_while_subshell_busy(kernel_client):
     info_start = time.monotonic()
     kernel_client.shell_channel.send(info_request)
 
-    info_reply = await _read_until_parent(
-        kernel_client.shell_channel, info_id, timeout=3.0
-    )
+    info_reply = await _read_until_parent(kernel_client.shell_channel, info_id, timeout=3.0)
     info_elapsed = time.monotonic() - info_start
 
     assert info_reply["content"]["status"] == "ok"
@@ -172,9 +170,7 @@ async def test_kernel_info_unblocked_while_subshell_busy(kernel_client):
     )
 
     # And the execute eventually completes — proves we didn't break execution.
-    exec_reply = await _read_until_parent(
-        kernel_client.shell_channel, exec_msg_id, timeout=15.0
-    )
+    exec_reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=15.0)
     assert exec_reply["content"]["status"] == "ok"
 
 
@@ -208,21 +204,14 @@ async def test_interrupt_subshell_terminates_busy_cell(kernel_client):
     assert subshell_id is not None
     install_subshell_routing(kernel_client)
 
-    long_code = (
-        "import time\n"
-        "for i in range(20):\n"
-        "    time.sleep(1)\n"
-        "print('did NOT interrupt')\n"
-    )
+    long_code = "import time\nfor i in range(20):\n    time.sleep(1)\nprint('did NOT interrupt')\n"
     exec_msg_id = kernel_client.execute(long_code, allow_stdin=False)
     await _wait_for_iopub_busy(kernel_client, exec_msg_id, timeout=5.0)
 
     interrupt_start = time.monotonic()
     interrupt_subshell(kernel_client, subshell_id)
 
-    exec_reply = await _read_until_parent(
-        kernel_client.shell_channel, exec_msg_id, timeout=5.0
-    )
+    exec_reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
     interrupt_elapsed = time.monotonic() - interrupt_start
 
     assert exec_reply["content"]["status"] == "error"
@@ -236,6 +225,7 @@ def test_cleanup_after_restart_evicts_nbmodel_state():
     """After explicit restart, nbmodel's stale per-kernel state is cleared so
     the next execute rebuilds against the new kernel process.
     """
+
     class _StubClient:
         def __init__(self):
             self.stop_calls = 0
@@ -284,8 +274,8 @@ def test_cleanup_after_restart_evicts_nbmodel_state():
     assert not getattr(client, "_hypernote_restart_hook_installed", False)
 
 
-def test_validate_nbmodel_internals_warns_on_missing_attrs(caplog):
-    """Surface a refactor of jupyter_server_nbmodel as a startup warning.
+def test_validate_nbmodel_internals_fails_on_missing_attrs():
+    """Refuse startup when jupyter_server_nbmodel's private contract changed.
 
     Without this, `cleanup_after_restart` silently no-ops when nbmodel
     renames its name-mangled attributes — the bug returns invisibly.
@@ -294,17 +284,12 @@ def test_validate_nbmodel_internals_warns_on_missing_attrs(caplog):
     class _BareStack:
         pass
 
-    with caplog.at_level("WARNING"):
+    with pytest.raises(RuntimeError, match="incompatible jupyter-server-nbmodel"):
         validate_nbmodel_internals(_BareStack())
-    messages = [r.message for r in caplog.records]
-    assert any("ExecutionStack is missing expected attrs" in m for m in messages)
-    # All five expected attrs should appear in the warning so debug is easy.
-    for attr in NBMODEL_PRIVATE_ATTRS:
-        assert any(attr in m for m in messages)
 
 
-def test_validate_nbmodel_internals_silent_when_attrs_present(caplog):
-    """No warning when nbmodel internals match expectations."""
+def test_validate_nbmodel_internals_accepts_complete_contract():
+    """Startup continues when nbmodel internals match expectations."""
 
     class _CompleteStack:
         pass
@@ -312,10 +297,7 @@ def test_validate_nbmodel_internals_silent_when_attrs_present(caplog):
     for attr in NBMODEL_PRIVATE_ATTRS:
         setattr(_CompleteStack, attr, {})
 
-    with caplog.at_level("WARNING"):
-        validate_nbmodel_internals(_CompleteStack())
-    messages = [r.message for r in caplog.records]
-    assert not any("ExecutionStack is missing" in m for m in messages)
+    validate_nbmodel_internals(_CompleteStack())
 
 
 def test_cleanup_after_restart_is_safe_when_kernel_unknown():

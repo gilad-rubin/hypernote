@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import urllib.parse
+
+from click.testing import CliRunner
 
 import hypernote
 from hypernote import ChangeKind
+from hypernote.cli.main import cli
 from tests.conftest import LiveServer
 from tests.helpers import (
     await_job,
@@ -27,6 +31,51 @@ async def _create_live_notebook(jupyter_api, prefix: str) -> str:
         code_cell("cell-b", "name = input('Name? ')\nprint(f'hello {name}')"),
     )
     return path
+
+
+def test_cli_discovers_generated_local_server_token(live_server: LiveServer):
+    path = "cli-token-discovery.ipynb"
+
+    result = CliRunner().invoke(
+        cli,
+        ["--server", live_server.base_url, "create", path, "--empty", "--brief"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["path"] == path
+    assert (live_server.root_dir / path).exists()
+
+
+async def test_sdk_move_preserves_nested_cell_state(jupyter_api, live_server: LiveServer):
+    path = "move-preserves-state.ipynb"
+    moving = code_cell("cell-a", "print('kept')")
+    moving["execution_count"] = 7
+    moving["metadata"] = {"custom": {"nested": ["value"]}}
+    moving["outputs"] = [
+        {"output_type": "stream", "name": "stdout", "text": ["kept\n"]}
+    ]
+    await create_notebook(jupyter_api, path, moving, code_cell("cell-b", "pass"))
+    baseline_response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    baseline_response.raise_for_status()
+    baseline = baseline_response.json()["content"]["cells"][0]
+    notebook = await asyncio.to_thread(
+        hypernote.connect,
+        path,
+        False,
+        server=live_server.base_url,
+        token=live_server.token,
+    )
+
+    await asyncio.to_thread(notebook.cells["cell-a"].move, after="cell-b")
+
+    response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    response.raise_for_status()
+    cells = response.json()["content"]["cells"]
+    assert [cell["id"] for cell in cells] == ["cell-b", "cell-a"]
+    assert cells[1]["source"] == baseline["source"]
+    assert cells[1]["execution_count"] == baseline["execution_count"]
+    assert cells[1]["outputs"] == baseline["outputs"]
+    assert cells[1]["metadata"]["custom"] == baseline["metadata"]["custom"]
 
 
 async def test_execute_persists_output(
@@ -163,6 +212,41 @@ async def test_document_insert_execute_roundtrip(
     inserted_cell = next(cell for cell in cells if cell["id"] == "cell-inserted")
     assert inserted_cell["execution_count"] is not None
     assert inserted_cell["outputs"], "Expected inserted cell outputs to persist"
+
+
+async def test_cells_summary_bounds_rich_outputs_before_http_transport(
+    hypernote_api,
+    jupyter_api,
+):
+    notebook = f"hypernote-summary-{asyncio.get_running_loop().time():.6f}.ipynb"
+    cell = code_cell("rich-cell", "display(value)")
+    cell["execution_count"] = 1
+    cell["outputs"] = [
+        {
+            "output_type": "display_data",
+            "data": {
+                "text/plain": "short preview",
+                "text/html": "<div>" + ("x" * 100_000) + "</div>",
+            },
+            "metadata": {},
+        }
+    ]
+    await create_notebook(jupyter_api, notebook, cell)
+    quoted = urllib.parse.quote(notebook, safe="")
+
+    response = await hypernote_api.get(
+        f"/notebooks/{quoted}/cells",
+        params={"view": "summary", "max_chars": 32},
+    )
+
+    response.raise_for_status()
+    assert len(response.content) < 5_000
+    summarized = response.json()["cells"][0]
+    output = summarized["outputs"][0]
+    assert "data" not in output
+    assert output["text"] == "short preview"
+    assert output["data_sizes"]["text/html"] == 100_011
+    assert len(summarized["outputs_hash"]) == 64
 
 
 async def test_sdk_diff_reports_add_edit_and_execution_changes(

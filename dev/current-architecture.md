@@ -18,7 +18,10 @@ Jupyter shared document + kernel/session primitives
 
 - The SDK is the public semantic center.
 - The CLI is a thin shell over the SDK.
-- `setup serve` is the CLI bootstrap path for starting a local Hypernote-enabled JupyterLab server.
+- `setup serve` is the CLI bootstrap path for starting a local Hypernote-enabled
+  JupyterLab server. It rejects non-loopback bind addresses and leaves Jupyter's
+  token authentication and XSRF protection enabled. CLI commands discover a
+  generated token only from the matching local Jupyter runtime entry.
 - Notebook reads and writes must go through the shared-document path.
 - Execution must resolve cell source from the same document model the UI sees.
 - Servers launched by `setup serve` use Jupyter's temporary RTC collaboration journal;
@@ -37,6 +40,33 @@ Jupyter shared document + kernel/session primitives
 - runtime creation must resolve the desired kernel from an explicit override, otherwise the
   notebook metadata kernelspec, otherwise `python3`
 - Hypernote must not silently reuse a live runtime if the notebook now targets a different kernel
+- a detached runtime with active jobs is never eligible for idle collection
+- queued jobs remain strongly owned by the execution orchestrator until they
+  finish, and extension shutdown drains them before runtime cleanup
+- interrupt and stdin require an existing live runtime; control operations do
+  not create replacement kernels
+
+## Bounded observation path
+
+The Shared Document and Notebook File retain raw outputs. Compact observation
+does not transport those outputs and truncate them afterward:
+
+1. `GET .../cells?view=summary&max_chars=N` reads current Shared Document state.
+2. The server replaces each raw output with a bounded text preview, MIME keys,
+   per-MIME character counts, and exact source/output hashes.
+3. SDK `status()`, `snapshot()`, and non-full `diff()` consume that summary.
+   Snapshot/diff comparison uses the exact hashes, so changes beyond the preview
+   boundary remain visible.
+4. Explicit `status(full=True)`, MIME reads, image export, and CLI
+   `--full-output` retain the raw path.
+
+The CLI adds a separate last-resort stdout guard. JSON over 2 MiB is written to
+the disposable workspace `tmp/` directory with owner-only file permissions, and
+stdout receives a pointer envelope. Global `--no-output-limit` is the explicit
+escape hatch.
+
+Pure preview and MIME-size shaping lives in `hypernote.observation`, shared by
+the server and SDK. The CLI does not own a parallel summary contract.
 
 ## Concurrent-actor model: subshells + route overrides
 
@@ -65,6 +95,10 @@ that uses `ctypes.pythonapi.PyThreadState_SetAsyncExc` to raise
 `KeyboardInterrupt` in the subshell thread (looked up by the
 `subshell-<id>` thread name). For non-Hypernote kernels the override
 falls through to the default SIGINT path.
+
+Hypernote's notebook interrupt endpoint first requires the runtime room already
+owned by that notebook. It never calls runtime creation, so interrupting a
+never-opened notebook returns an error instead of launching a kernel to stop it.
 
 ### 3. Restart-with-cleanup (so subsequent runs work)
 

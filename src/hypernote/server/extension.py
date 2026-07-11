@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from jupyter_server.extension.application import ExtensionApp
-from tornado.web import URLSpec
+from tornado.routing import URLSpec
 
 from hypernote.actor_ledger import MemoryLedger
 from hypernote.execution_orchestrator import ExecutionOrchestrator, SharedNotebookAccessor
@@ -47,6 +47,16 @@ class HypernoteExtension(ExtensionApp):
         self._init_event: asyncio.Event | None = None
         self._init_error: BaseException | None = None
 
+    async def start_extension(self) -> None:
+        """Validate the pinned nbmodel contract during extension startup."""
+        self._execution_stack()
+
+    def _execution_stack(self):
+        nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
+        execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
+        validate_nbmodel_internals(execution_stack)
+        return execution_stack
+
     async def _ensure_initialized(self) -> None:
         if hasattr(self, "_orchestrator"):
             return
@@ -64,11 +74,12 @@ class HypernoteExtension(ExtensionApp):
 
         self._init_event = asyncio.Event()
         try:
+            serverapp = self.serverapp
+            if serverapp is None:
+                raise RuntimeError("Hypernote extension has no Jupyter Server application")
             await self._ledger.initialize()
-            nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
-            execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
-            validate_nbmodel_internals(execution_stack)
-            ydoc_ext = _get_extension_instance(self.serverapp, YDOC_EXTENSION_NAME)
+            execution_stack = self._execution_stack()
+            ydoc_ext = _get_extension_instance(serverapp, YDOC_EXTENSION_NAME)
 
             runtime_mgr = RuntimeManager(
                 session_manager=self.settings["session_manager"],
@@ -79,7 +90,7 @@ class HypernoteExtension(ExtensionApp):
             await runtime_mgr.start_gc_loop()
 
             notebook_accessor = SharedNotebookAccessor(
-                ydoc_ext, self.serverapp.contents_manager
+                ydoc_ext, serverapp.contents_manager
             )
             self._runtime_mgr = runtime_mgr
             self._orchestrator = ExecutionOrchestrator(
@@ -106,9 +117,7 @@ class HypernoteExtension(ExtensionApp):
     def _server_diagnostics(self) -> dict[str, str]:
         diagnostics: dict[str, str] = {}
         try:
-            nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
-            execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
-            validate_nbmodel_internals(execution_stack)
+            self._execution_stack()
         except Exception as exc:
             diagnostics["jupyter_server_nbmodel"] = f"error: {exc}"
         else:
@@ -123,7 +132,10 @@ class HypernoteExtension(ExtensionApp):
         return diagnostics
 
     def _install_interrupt_intercept(self) -> None:
-        web_app = self.serverapp.web_app
+        serverapp = self.serverapp
+        if serverapp is None:
+            raise RuntimeError("Hypernote extension has no Jupyter Server application")
+        web_app = serverapp.web_app
         kwargs = {"get_orchestrator": self._get_orchestrator}
         # Order matters: insert at index 0 so our routes win over Jupyter
         # Server's default `/api/kernels/{id}/(restart|interrupt)` handler.
@@ -155,7 +167,10 @@ class HypernoteExtension(ExtensionApp):
         rules in order, find the first one whose URL pattern matches each
         probe path, and warn loudly if it isn't ours.
         """
-        web_app = self.serverapp.web_app
+        serverapp = self.serverapp
+        if serverapp is None:
+            raise RuntimeError("Hypernote extension has no Jupyter Server application")
+        web_app = serverapp.web_app
         probes = (
             ("/api/kernels/test-kernel-probe/interrupt", KernelInterruptInterceptHandler),
             ("/api/kernels/test-kernel-probe/restart", KernelRestartInterceptHandler),
@@ -241,6 +256,8 @@ class HypernoteExtension(ExtensionApp):
         return self._orchestrator
 
     async def stop_extension(self) -> None:
+        if hasattr(self, "_orchestrator"):
+            await self._orchestrator.shutdown()
         if hasattr(self, "_runtime_mgr"):
             await self._runtime_mgr.shutdown()
         if hasattr(self, "_ledger"):

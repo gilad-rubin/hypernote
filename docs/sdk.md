@@ -75,8 +75,7 @@ cell. If exact empty state matters, create the notebook with
 - `to_dict()`
 
 `Runtime` reflects live notebook-scoped control-plane state. It is not durable across runtime stop or server restart.
-`Runtime.ensure()` reopens against the notebook's current metadata kernelspec unless the caller
-explicitly requests another kernel.
+`Runtime.ensure()` reopens against the notebook's current metadata kernelspec.
 `Runtime.stop()` is idempotent when there is no runtime to stop: on a notebook whose kernel was
 never opened it is a pure no-op (returns the runtime without raising). `Notebook.restart()`
 therefore works on such a notebook — its stop step no-ops and its subsequent ensure step brings
@@ -111,14 +110,19 @@ job.wait(timeout=60)
 
 For the smallest human confirmation after a run, prefer `nb.status().summary`.
 Use `nb.status(full=True)` only when you need full source/output details.
+Default status, snapshot, and non-full diff calls request server-side summaries:
+raw outputs are replaced before HTTP serialization, while exact server-computed
+source/output hashes preserve change detection beyond the preview boundary.
+Rich summaries expose `data_keys` plus `data_sizes` character counts per MIME
+type.
 `aggregates()` and `compact_dict()` include the snapshot token used by `diff`;
 that is useful for tooling but noisier than the summary string.
 Preview helpers return structured dictionaries for tools, not raw stdout
 strings; for example, `cell.output_preview(full_output=True)` includes fields
 such as `text`, `truncated`, and character counts.
-You do not need `nb.status(full=True)` before calling
-`status.cell(cell_id).output_preview(full_output=True)`; `full_output=True` on
-the preview helper is the knob that controls the output preview.
+`full_output=True` can preserve all text already present in a `CellStatus`, but
+it cannot expand a server-side summary back into raw output. Build the status
+with `nb.status(full=True)` when the complete payload is required.
 The CLI's `--brief` mode uses the same preview helpers so agents still see the
 cell result while avoiding bulky raw outputs and hints.
 

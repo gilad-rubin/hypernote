@@ -49,6 +49,12 @@ The default install includes the JupyterLab integration stack Hypernote needs:
 JupyterLab, shared-document support, server-side notebook execution, and the
 Hypernote server extension.
 
+Hypernote supports Python 3.11 through 3.13. `setup serve` is intentionally
+local-only: it accepts loopback hosts such as `127.0.0.1`, `localhost`, and
+`::1`, and rejects LAN or public bind addresses. Jupyter generates a local
+authentication token; subsequent Hypernote CLI commands discover it
+automatically when `--server` points at that server.
+
 Use `hypernote[dev]` only for local development and CI tooling.
 
 Examples:

@@ -309,6 +309,7 @@ class RuntimeManager:
 
             idle = (
                 room.state == RuntimeState.LIVE_DETACHED
+                and not room.active_jobs
                 and now - room.last_activity > self._policy.idle_ttl_seconds
             )
             if idle:

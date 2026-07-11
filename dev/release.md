@@ -21,9 +21,14 @@ substantive change.
 git checkout master
 git pull --ff-only origin master
 uv run ruff check src/hypernote tests
+uv run pyright
 uv run python -m pytest -q
 HYPERNOTE_INTEGRATION=1 uv run python -m pytest -q tests/test_browser_regression.py
 ```
+
+The release PR must also pass the repository's required `CI` checks: quality,
+Python 3.11-3.13 unit tests, live/browser integration, and installed-package
+smoke tests.
 
 ```bash
 # 1. branch
@@ -97,8 +102,9 @@ reads the checked-in version from `pyproject.toml`, skips if `vX.Y.Z` already
 exists, and otherwise builds, tests, tags, publishes a GitHub release, and
 publishes to PyPI. `workflow_dispatch` remains available only as a recovery
 fallback; the normal path should not require a manual workflow run. Bot-authored
-pushes from the recovery path are ignored so the workflow cannot self-trigger a
-second release run.
+runs are ignored so the workflow cannot self-trigger a second release. Recovery
+runs still require the requested version to be present in `pyproject.toml`; the
+workflow never edits or pushes release source.
 
 The release workflow then, in order (matches
 [`.github/workflows/release.yml`](../.github/workflows/release.yml)):
@@ -109,10 +115,11 @@ The release workflow then, in order (matches
 2. **Skips duplicate releases** if the `vX.Y.Z` tag already exists on a
    merge-to-`master` run.
 3. **Ensures the version is checked in.** Release PRs should already have the
-   version bump and lock refresh. Manual fallback runs may still commit the
-   version bump.
+   version bump and lock refresh. Manual fallback runs fail on a mismatch rather
+   than editing the source branch.
 4. **Builds** wheel + sdist via `uv build`.
-5. **Verifies the wheel** installs with `uv run --isolated --no-project --with dist/*.whl python -c "import hypernote; print('ok')"`.
+5. **Verifies the wheel** by running its installed `hypernote --help` command and
+   checking the installed Jupyter server extension entry point.
 6. **Uploads the build artifacts** for the publish job.
 7. **Runs the full test suite** under `--extra dev`, including Playwright with `--with-deps chromium`.
 8. **Creates and pushes the `vX.Y.Z` git tag** after build and tests pass,
