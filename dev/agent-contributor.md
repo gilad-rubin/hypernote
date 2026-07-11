@@ -102,6 +102,10 @@ Default CLI contract:
   writes.
 - Runtime creation must honor the requested kernel first, otherwise notebook
   metadata `kernelspec.name`, otherwise `python3`.
+- `setup serve` is local-only. Keep its bind address on loopback and do not
+  disable Jupyter's XSRF protection.
+- Hypernote's restart integration depends on pinned nbmodel internals. Missing
+  required private attributes are a startup error, not a degraded warning.
 - Keep control-plane state ephemeral. Do not add durable job history unless the
   product explicitly needs it.
 - Our system is part of done. After every meaningful change, update the relevant

@@ -4,6 +4,52 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.0 - 2026-07-11
+
+Notebook observation is now bounded before it crosses the server boundary, so
+agents can inspect pathological rich output without flooding HTTP, stdout, or
+context. Runtime control is stricter about preserving the kernel selected for a
+job, and the packaged local server now enforces its loopback-only security
+boundary.
+
+### Added
+
+- Compact cells reads now return bounded text previews, per-MIME character
+  counts, and exact source/output hashes for snapshot and diff correctness.
+- CLI JSON output has a 2 MiB default ceiling: oversized payloads are written
+  beneath disposable `tmp/` storage and stdout receives a bounded pointer.
+  `--no-output-limit` is the explicit escape hatch.
+- Pull requests now run quality checks, Python 3.11-3.13 unit tests,
+  live/browser integration, and an installed-wheel smoke test.
+- `SKILL.md` includes a source-grounded Superposition-in-notebooks recipe.
+
+### Changed
+
+- Default `status`, `cat`, snapshot, and compact diff reads use server-side
+  summaries. Explicit full-output, MIME, and image-saving reads remain raw.
+- `setup serve` is explicitly local-only: loopback hosts are accepted, remote
+  bind addresses are rejected, and Jupyter's XSRF protection remains enabled.
+  Jupyter generates the local authentication token and later Hypernote CLI
+  commands discover it from the matching user-private server record.
+- Hypernote declares Python 3.11-3.13 support and pins
+  `jupyter-server-nbmodel` to the private contract verified by the integration
+  suite. Missing required nbmodel internals now fail extension startup.
+
+### Fixed
+
+- Idle runtime collection no longer stops a detached runtime with an active
+  job.
+- Cell moves mutate only the moved shared-document cell rather than replacing
+  the complete notebook document.
+- List-form Jupyter stream output emits only the newly appended suffix.
+- Queued execution and stdin replies reject a disappeared or replacement
+  runtime instead of silently creating or rebinding to a kernel.
+- `cat --full-output` no longer raises `NameError` for long ANSI-decorated text.
+- `hypernote.__version__` now reflects the installed package metadata instead
+  of a stale hard-coded value.
+- Summary hashing no longer allocates an output-sized serialized copy of large
+  MIME values.
+
 ## 0.5.0 - 2026-06-14
 
 Agents can now see rich cell outputs, not just text previews: raw MIME bundles

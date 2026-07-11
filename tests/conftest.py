@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +12,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from hypernote.cli.main import HYPERNOTE_EXTENSION_FLAGS, HYPERNOTE_YSTORE_CLASS
+from hypernote.cli.main import (
+    _running_jupyter_servers,
+    _serve_command,
+    _server_matches_url,
+)
 from tests.helpers import auth_headers, hypernote_headers
 
 
@@ -21,7 +24,7 @@ from tests.helpers import auth_headers, hypernote_headers
 class LiveServer:
     base_url: str
     root_dir: Path
-    token: str = ""
+    token: str
 
 
 def _free_port() -> int:
@@ -37,20 +40,13 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "jupyterlab",
-        "--no-browser",
-        f"--ServerApp.port={port}",
-        "--ServerApp.port_retries=0",
-        "--ServerApp.token=",
-        "--ServerApp.password=",
-        "--ServerApp.disable_check_xsrf=True",
-        f"--ServerApp.root_dir={root_dir}",
-        f"--ServerApp.jpserver_extensions={HYPERNOTE_EXTENSION_FLAGS}",
-        f"--YDocExtension.ystore_class={HYPERNOTE_YSTORE_CLASS}",
-    ]
+    cmd = _serve_command(
+        root=root_dir,
+        host="127.0.0.1",
+        port=port,
+        token="",
+        no_browser=True,
+    )
     env = os.environ.copy()
     process = subprocess.Popen(
         cmd,
@@ -63,13 +59,34 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
 
     try:
         deadline = time.monotonic() + 60
+        token: str | None = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(
                     "JupyterLab exited during startup.\n" + log_path.read_text(errors="ignore")
                 )
             try:
-                response = httpx.get(f"{base_url}/hypernote/api/jobs", timeout=1)
+                matching_server = next(
+                    (
+                        server
+                        for server in _running_jupyter_servers()
+                        if _server_matches_url(base_url, server)
+                    ),
+                    None,
+                )
+                if matching_server is None:
+                    time.sleep(0.1)
+                    continue
+                candidate = matching_server.get("token")
+                if not isinstance(candidate, str) or not candidate:
+                    time.sleep(0.1)
+                    continue
+                token = candidate
+                response = httpx.get(
+                    f"{base_url}/hypernote/api/jobs",
+                    headers=auth_headers(token),
+                    timeout=1,
+                )
                 if response.status_code == 200:
                     break
             except Exception:
@@ -81,7 +98,8 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
                 + log_path.read_text(errors="ignore")
             )
 
-        yield LiveServer(base_url=base_url, root_dir=root_dir)
+        assert token is not None
+        yield LiveServer(base_url=base_url, root_dir=root_dir, token=token)
     finally:
         process.terminate()
         try:

@@ -1999,8 +1999,159 @@ def test_setup_serve_launches_jupyterlab_with_browser_by_default(
     assert f"--ServerApp.root_dir={tmp_path.resolve()}" in cmd
     assert f"--ServerApp.jpserver_extensions={cli_main.HYPERNOTE_EXTENSION_FLAGS}" in cmd
     assert "--YDocExtension.ystore_class=jupyter_server_ydoc.stores.TempFileYStore" in cmd
+    assert "--ServerApp.disable_check_xsrf=True" not in cmd
+    assert not any(argument.startswith("--IdentityProvider.token=") for argument in cmd)
     assert captured["cwd"] == str(tmp_path.resolve())
     assert captured["check"] is False
+
+
+def test_setup_serve_rejects_non_loopback_host(runner, monkeypatch, tmp_path):
+    monkeypatch.setattr(cli_main.importlib.util, "find_spec", lambda name: object())
+
+    def unexpected_run(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("server must not start")
+
+    monkeypatch.setattr(cli_main.subprocess, "run", unexpected_run)
+
+    result = runner.invoke(
+        cli,
+        [
+            "--server",
+            "http://0.0.0.0:8899",
+            "setup",
+            "serve",
+            "--root",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "local-only" in result.output
+    assert "127.0.0.1" in result.output
+
+
+@pytest.mark.parametrize("host", ["localhost", "localhost.", "127.0.0.2", "::1"])
+def test_setup_serve_accepts_loopback_host_forms(host):
+    cli_main._require_loopback_host(host)
+
+
+def test_setup_serve_formats_ipv6_url():
+    assert cli_main._server_url("::1", 8899) == "http://[::1]:8899"
+
+
+@pytest.mark.parametrize("host", ["example.com", "192.168.1.10", "0.0.0.0", "::"])
+def test_setup_serve_rejects_non_loopback_host_forms(host):
+    with pytest.raises(cli_main.click.ClickException, match="local-only"):
+        cli_main._require_loopback_host(host)
+
+
+def test_explicit_token_wins_over_running_server_discovery(monkeypatch):
+    config = cli_main.CLIConfig(
+        server="http://127.0.0.1:8888",
+        token="explicit-token",
+        actor_id="cli-agent",
+        actor_type="agent",
+        timeout=30,
+        json_output_limit_bytes=None,
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "_running_jupyter_servers",
+        lambda: [{"url": config.server, "token": "discovered-token"}],
+    )
+
+    assert cli_main._resolved_token(config) == "explicit-token"
+
+
+def test_token_is_discovered_from_matching_local_jupyter_server(monkeypatch):
+    config = cli_main.CLIConfig(
+        server="http://127.0.0.1:8888",
+        token=None,
+        actor_id="cli-agent",
+        actor_type="agent",
+        timeout=30,
+        json_output_limit_bytes=None,
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "_running_jupyter_servers",
+        lambda: [
+            {"url": "http://127.0.0.1:9999", "token": "wrong-server"},
+            {"url": "http://localhost:8888", "token": "local-token"},
+        ],
+    )
+
+    assert cli_main._resolved_token(config) == "local-token"
+
+
+@pytest.mark.parametrize(
+    "configured_server",
+    [
+        "http://remote.example:8888",
+        "https://localhost:8888",
+        "http://localhost:8888/other-base",
+    ],
+)
+def test_generated_token_is_not_discovered_for_a_different_server(
+    monkeypatch,
+    configured_server,
+):
+    config = cli_main.CLIConfig(
+        server=configured_server,
+        token=None,
+        actor_id="cli-agent",
+        actor_type="agent",
+        timeout=30,
+        json_output_limit_bytes=None,
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "_running_jupyter_servers",
+        lambda: [{"url": "http://0.0.0.0:8888/", "token": "local-token"}],
+    )
+
+    assert cli_main._resolved_token(config) is None
+
+
+def test_generated_token_is_discovered_for_loopback_access_to_a_wildcard_bind(monkeypatch):
+    config = cli_main.CLIConfig(
+        server="http://localhost:8888/",
+        token=None,
+        actor_id="cli-agent",
+        actor_type="agent",
+        timeout=30,
+        json_output_limit_bytes=None,
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "_running_jupyter_servers",
+        lambda: [{"url": "http://0.0.0.0:8888/", "token": "local-token"}],
+    )
+
+    assert cli_main._resolved_token(config) == "local-token"
+
+
+def test_explicit_setup_serve_token_is_passed_to_identity_provider(
+    runner,
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(cli_main.importlib.util, "find_spec", lambda name: object())
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, cwd, check):  # noqa: ANN001
+        captured["cmd"] = cmd
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cli_main.subprocess, "run", fake_run)
+
+    result = runner.invoke(
+        cli,
+        ["--token", "chosen-token", "setup", "serve", "--root", str(tmp_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "--IdentityProvider.token=chosen-token" in captured["cmd"]
 
 
 def test_setup_serve_no_browser_suppresses_browser_launch(runner, monkeypatch, tmp_path):

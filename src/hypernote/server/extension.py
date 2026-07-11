@@ -47,6 +47,16 @@ class HypernoteExtension(ExtensionApp):
         self._init_event: asyncio.Event | None = None
         self._init_error: BaseException | None = None
 
+    async def start_extension(self) -> None:
+        """Validate the pinned nbmodel contract during extension startup."""
+        self._execution_stack()
+
+    def _execution_stack(self):
+        nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
+        execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
+        validate_nbmodel_internals(execution_stack)
+        return execution_stack
+
     async def _ensure_initialized(self) -> None:
         if hasattr(self, "_orchestrator"):
             return
@@ -65,9 +75,7 @@ class HypernoteExtension(ExtensionApp):
         self._init_event = asyncio.Event()
         try:
             await self._ledger.initialize()
-            nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
-            execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
-            validate_nbmodel_internals(execution_stack)
+            execution_stack = self._execution_stack()
             ydoc_ext = _get_extension_instance(self.serverapp, YDOC_EXTENSION_NAME)
 
             runtime_mgr = RuntimeManager(
@@ -106,9 +114,7 @@ class HypernoteExtension(ExtensionApp):
     def _server_diagnostics(self) -> dict[str, str]:
         diagnostics: dict[str, str] = {}
         try:
-            nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
-            execution_stack = getattr(nbmodel_ext, "_Extension__execution_stack")
-            validate_nbmodel_internals(execution_stack)
+            self._execution_stack()
         except Exception as exc:
             diagnostics["jupyter_server_nbmodel"] = f"error: {exc}"
         else:

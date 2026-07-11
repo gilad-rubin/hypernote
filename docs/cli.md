@@ -157,6 +157,9 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
 
 - `hypernote setup serve`
   - starts a Hypernote-enabled JupyterLab server in the current Python environment
+  - accepts loopback hosts only; LAN and public bind addresses are rejected
+  - leaves Jupyter token authentication and XSRF protection enabled; later CLI
+    commands discover the generated token for the matching local server
   - opens a browser tab by default; use `--no-browser` to keep the same server without opening a tab
   - uses Jupyter's temporary real-time collaboration journal; the `.ipynb` remains the durable notebook artifact
 - agent automation that does not want an automatic Lab tab should redirect

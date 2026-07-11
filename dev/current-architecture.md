@@ -18,7 +18,9 @@ Jupyter shared document + kernel/session primitives
 
 - The SDK is the public semantic center.
 - The CLI is a thin shell over the SDK.
-- `setup serve` is the CLI bootstrap path for starting a local Hypernote-enabled JupyterLab server.
+- `setup serve` is the CLI bootstrap path for starting a local Hypernote-enabled
+  JupyterLab server. It rejects non-loopback bind addresses and leaves Jupyter's
+  XSRF protection enabled.
 - Notebook reads and writes must go through the shared-document path.
 - Execution must resolve cell source from the same document model the UI sees.
 - Servers launched by `setup serve` use Jupyter's temporary RTC collaboration journal;
