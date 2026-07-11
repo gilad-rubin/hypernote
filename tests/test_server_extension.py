@@ -11,6 +11,7 @@ from hypernote.server.extension import (
     NBMODEL_EXTENSION_NAME,
     HypernoteExtension,
 )
+from hypernote.server.subshell import NBMODEL_PRIVATE_ATTRS
 
 
 class _FakeLedger:
@@ -33,10 +34,32 @@ class _FakeNbmodelExtension:
     pass
 
 
+def _complete_execution_stack() -> SimpleNamespace:
+    stack = SimpleNamespace()
+    for attribute in NBMODEL_PRIVATE_ATTRS:
+        setattr(stack, attribute, {})
+    return stack
+
+
+@pytest.mark.asyncio
+async def test_extension_start_hook_eagerly_validates_nbmodel_contract():
+    fake_nbmodel = _FakeNbmodelExtension()
+    fake_nbmodel._Extension__execution_stack = SimpleNamespace()
+    ext = HypernoteExtension.__new__(HypernoteExtension)
+    ext.serverapp = SimpleNamespace(
+        extension_manager=SimpleNamespace(
+            extension_apps={NBMODEL_EXTENSION_NAME: {fake_nbmodel}},
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="incompatible jupyter-server-nbmodel"):
+        await ext.start_extension()
+
+
 @pytest.mark.asyncio
 async def test_extension_startup_requires_shared_document_extension(monkeypatch):
     fake_nbmodel = _FakeNbmodelExtension()
-    fake_nbmodel._Extension__execution_stack = object()
+    fake_nbmodel._Extension__execution_stack = _complete_execution_stack()
     ext = HypernoteExtension.__new__(HypernoteExtension)
     ext._ledger = _FakeLedger()
     ext._init_event = None
@@ -58,7 +81,7 @@ async def test_extension_startup_requires_shared_document_extension(monkeypatch)
 @pytest.mark.asyncio
 async def test_extension_startup_failure_is_replayed(monkeypatch):
     fake_nbmodel = _FakeNbmodelExtension()
-    fake_nbmodel._Extension__execution_stack = object()
+    fake_nbmodel._Extension__execution_stack = _complete_execution_stack()
     ext = HypernoteExtension.__new__(HypernoteExtension)
     ext._ledger = _FakeLedger()
     ext._init_event = None

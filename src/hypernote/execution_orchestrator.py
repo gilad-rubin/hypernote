@@ -19,7 +19,8 @@ from jupyter_server_ydoc.utils import encode_file_path, room_id_from_encoded_pat
 from pycrdt import Map
 
 from hypernote.actor_ledger import ActorType, Job, JobAction, JobStatus, Ledger
-from hypernote.runtime_manager import RuntimeManager, RuntimeState
+from hypernote.observation import hash_json, hash_text, summarize_output
+from hypernote.runtime_manager import NotebookRoom, RuntimeManager, RuntimeState
 from hypernote.server.subshell import (
     ensure_subshell,
     install_subshell_routing,
@@ -94,19 +95,49 @@ class SharedNotebookAccessor:
             logger.warning("Multiple cells found for %s in %s; using first", cell_id, notebook_id)
         return matches[0]
 
-    async def list_cells(self, notebook_id: str) -> list[dict[str, Any]]:
-        model = await self.get_notebook_model(notebook_id, content=True)
+    async def list_cells(
+        self,
+        notebook_id: str,
+        *,
+        summary: bool = False,
+        max_output_chars: int = 400,
+    ) -> list[dict[str, Any]]:
+        room = await self.get_document_room(notebook_id)
+        notebook = room._document
         cells = []
-        for idx, cell in enumerate(model["content"].get("cells", [])):
+        for idx in range(len(notebook.ycells)):
+            cell = notebook.get_cell(idx)
+            raw_outputs = cell.get("outputs", [])
+            outputs = (
+                [
+                    summarize_output(
+                        output,
+                        max_chars=max_output_chars,
+                        preserve_lines=True,
+                    )
+                    for output in raw_outputs
+                ]
+                if summary
+                else raw_outputs
+            )
+            source = _cell_source(cell)
             cells.append(
                 {
                     "id": cell.get("id", f"cell-{idx}"),
                     "type": cell.get("cell_type", "code"),
-                    "source": _cell_source(cell),
+                    "source": source,
                     "index": idx,
                     "execution_count": cell.get("execution_count"),
-                    "outputs": list(cell.get("outputs", [])),
+                    "outputs": outputs,
                     "metadata": cell.get("metadata", {}),
+                    **(
+                        {
+                            "source_hash": hash_text(source),
+                            "outputs_hash": hash_json(raw_outputs),
+                        }
+                        if summary
+                        else {}
+                    ),
                 }
             )
         return cells
@@ -184,19 +215,13 @@ class SharedNotebookAccessor:
         _validate_position(before=before, after=after)
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        cells = [notebook.get_cell(i) for i in range(len(notebook.ycells))]
-        index = _find_cell_index(cells, cell_id)
-        cell = cells.pop(index)
-        target = _resolve_insert_index(cells, before=before, after=after)
-        cells.insert(target, cell)
-        await notebook.aset(
-            {
-                "cells": _assign_position_keys(cells),
-                "metadata": notebook.get()["metadata"],
-                "nbformat": notebook.get()["nbformat"],
-                "nbformat_minor": notebook.get()["nbformat_minor"],
-            }
-        )
+        index = _find_ycell_index(notebook.ycells, cell_id)
+        cell = notebook.get_cell(index)
+        notebook.ycells.pop(index)
+        remaining = [notebook.get_cell(i) for i in range(len(notebook.ycells))]
+        target = _resolve_insert_index(remaining, before=before, after=after)
+        notebook.ycells.insert(target, notebook.create_ycell(cell))
+        _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
 
@@ -276,6 +301,7 @@ class ExecutionOrchestrator:
         self._notebook = notebook_accessor
         self._awaiting_input_signatures: dict[str, str] = {}
         self._resumed_input_signatures: dict[str, str] = {}
+        self._job_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def ledger(self) -> Ledger:
@@ -315,32 +341,48 @@ class ExecutionOrchestrator:
             runtime_id=room.room_id,
         )
         self._runtime_mgr.mark_job_started(notebook_id, job.job_id)
-        asyncio.create_task(self._run_job(job, cell_ids, actor_id, actor_type))
+        task = asyncio.create_task(self._run_job(job, room, cell_ids, actor_id, actor_type))
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
         return job
+
+    async def shutdown(self) -> None:
+        """Cancel and drain every job owned by this orchestrator."""
+        tasks = tuple(self._job_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_job(
         self,
         job: Job,
+        room: NotebookRoom,
         cell_ids: list[str],
         actor_id: str,
         actor_type: ActorType,
     ) -> None:
-        room = await self._runtime_mgr.ensure_room(job.notebook_id)
         async with room.job_lock:
-            await self._ledger.update_job_status(
-                job.job_id,
-                JobStatus.RUNNING,
-                runtime_id=room.room_id,
-            )
-            self._runtime_mgr.touch_activity(room.room_id)
-
             try:
+                room = self._require_live_room(
+                    job.notebook_id,
+                    expected_room_id=room.room_id,
+                )
+                kernel_id = room.kernel_id
+                assert kernel_id is not None
+                await self._ledger.update_job_status(
+                    job.job_id,
+                    JobStatus.RUNNING,
+                    runtime_id=room.room_id,
+                )
+                self._runtime_mgr.touch_activity(room.room_id)
+
                 for cell_id in cell_ids:
-                    await self._ensure_kernel_client_ready(room.kernel_id)
+                    await self._ensure_kernel_client_ready(kernel_id)
                     source = await self._notebook.get_cell_source(job.notebook_id, cell_id)
                     document_id = await self._notebook.ensure_document_room(job.notebook_id)
                     request_uid = self._stack.put(
-                        room.kernel_id,
+                        kernel_id,
                         source,
                         {"document_id": document_id, "cell_id": cell_id},
                     )
@@ -348,7 +390,7 @@ class ExecutionOrchestrator:
 
                     result = await self._poll_request(
                         room.room_id,
-                        room.kernel_id,
+                        kernel_id,
                         request_uid,
                         job.job_id,
                     )
@@ -429,9 +471,9 @@ class ExecutionOrchestrator:
         if job.status != JobStatus.AWAITING_INPUT:
             raise ValueError(f"Job {job_id} is {job.status}, not awaiting input")
 
-        room = await self._runtime_mgr.ensure_room(job.notebook_id)
-        if room.kernel_id is None:
-            raise ValueError(f"Notebook {job.notebook_id} has no live runtime")
+        if job.runtime_id is None:
+            raise ValueError(f"Job {job_id} has no recorded runtime")
+        room = self._require_live_room(job.notebook_id, expected_room_id=job.runtime_id)
 
         await self._stack.send_input(room.kernel_id, value)
         awaiting_signature = self._awaiting_input_signatures.get(job.job_id)
@@ -446,9 +488,7 @@ class ExecutionOrchestrator:
         )
         await self._ledger.update_job_status(job.job_id, JobStatus.RUNNING, runtime_id=room.room_id)
         next_state = (
-            RuntimeState.LIVE_ATTACHED
-            if room.attached_clients
-            else RuntimeState.LIVE_DETACHED
+            RuntimeState.LIVE_ATTACHED if room.attached_clients else RuntimeState.LIVE_DETACHED
         )
         self._runtime_mgr.set_runtime_state(room.room_id, next_state)
 
@@ -458,7 +498,7 @@ class ExecutionOrchestrator:
         actor_id: str,
         actor_type: ActorType,
     ) -> None:
-        room = await self._runtime_mgr.ensure_room(notebook_id)
+        room = self._require_live_room(notebook_id)
         # If the kernel is running a Hypernote-driven cell on a subshell,
         # process-wide SIGINT does not reach it. Send a subshell-targeted
         # interrupt via the kernel's main shell instead.
@@ -473,6 +513,21 @@ class ExecutionOrchestrator:
             action=JobAction.INTERRUPT,
             runtime_id=room.room_id,
         )
+
+    def _require_live_room(
+        self,
+        notebook_id: str,
+        *,
+        expected_room_id: str | None = None,
+    ) -> NotebookRoom:
+        room = self._runtime_mgr.get_room_for_notebook(notebook_id)
+        if room is None or not room.is_live or room.kernel_id is None:
+            raise ValueError(f"Notebook {notebook_id} has no live runtime")
+        if expected_room_id is not None and room.room_id != expected_room_id:
+            raise ValueError(
+                f"Notebook {notebook_id} runtime changed from {expected_room_id} to {room.room_id}"
+            )
+        return room
 
     def _interrupt_via_subshell(self, kernel_id: str | None) -> bool:
         """Return True iff a subshell-targeted interrupt was sent."""
@@ -591,6 +646,7 @@ def _resolve_insert_index(
         return len(cells)
     if before is not None:
         return _find_cell_index(cells, before)
+    assert after is not None
     return _find_cell_index(cells, after) + 1
 
 
@@ -624,8 +680,10 @@ def _assign_position_keys_ycells(ycells: Any) -> None:
         if not isinstance(metadata, Map):
             metadata = Map(metadata or {})
             ycell["metadata"] = metadata
+            metadata = ycell["metadata"]
         hypernote_meta = metadata.get("hypernote")
         if not isinstance(hypernote_meta, Map):
             hypernote_meta = Map(hypernote_meta or {})
             metadata["hypernote"] = hypernote_meta
+            hypernote_meta = metadata["hypernote"]
         hypernote_meta["position_key"] = f"{index:09d}"

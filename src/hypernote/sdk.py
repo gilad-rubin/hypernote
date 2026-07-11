@@ -25,11 +25,27 @@ from hypernote.errors import (
     NotebookNotFoundError,
     RuntimeUnavailableError,
 )
+from hypernote.observation import (
+    hash_json as _hash_json,
+)
+from hypernote.observation import (
+    hash_text as _hash_text,
+)
+from hypernote.observation import (
+    is_summarized_output as _is_summarized_output,
+)
+from hypernote.observation import (
+    output_text as _output_text,
+)
+from hypernote.observation import (
+    render_text_preview as _render_text_preview,
+)
+from hypernote.observation import (
+    summarize_output as _summarize_output,
+)
 
 SUMMARY_SOURCE_CHARS = 120
-SUMMARY_OUTPUT_TEXT_CHARS = 80
 DEFAULT_READ_OUTPUT_CHARS = 400
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 IMAGE_MIME_EXTENSIONS = {
     "image/png": "png",
     "image/jpeg": "jpg",
@@ -221,9 +237,12 @@ class CellStatus:
                 preserve_lines=True,
             )
             payload["tail_output"] = tail_preview["text"]
-            if tail_preview.get("truncated"):
+            if tail_preview.get("truncated") or outputs[-1].get("truncated"):
                 payload["tail_output_truncated"] = True
-                payload["tail_output_total_chars"] = tail_preview["total_chars"]
+                payload["tail_output_total_chars"] = max(
+                    int(tail_preview.get("total_chars", 0)),
+                    int(outputs[-1].get("total_chars", 0)),
+                )
         return payload
 
     def output_mime_bundles(
@@ -246,8 +265,7 @@ class CellStatus:
         outputs = list(self.outputs or ())
         _require_raw_outputs(outputs)
         return [
-            _output_mime_bundle(output, max_content_chars=max_content_chars)
-            for output in outputs
+            _output_mime_bundle(output, max_content_chars=max_content_chars) for output in outputs
         ]
 
     def mime_bundle_payload(
@@ -597,6 +615,7 @@ class Notebook(_SDKMixin):
     def __init__(self, path: str, _config: _Config):
         self.path = path
         self._config = _config
+        self._was_created = False
         self.cells = CellCollection(self)
         self.runtime = Runtime(self)
 
@@ -656,7 +675,23 @@ class Notebook(_SDKMixin):
         _raise_response(response)
         return response.json()["cell"]
 
-    def _cell_order(self) -> list[dict[str, Any]]:
+    def _cell_order(self, *, summary: bool = False) -> list[dict[str, Any]]:
+        if summary:
+            response = self._request(
+                "GET",
+                f"/hypernote/api/notebooks/{self._quote_path()}/cells",
+                hypernote=True,
+                params={"view": "summary", "max_chars": DEFAULT_READ_OUTPUT_CHARS},
+            )
+            _raise_notebook_response(response, self.path)
+            cells = response.json()["cells"]
+            return [
+                {
+                    **cell,
+                    "cell_type": cell.get("cell_type", cell.get("type", CellType.CODE.value)),
+                }
+                for cell in cells
+            ]
         model = self._get_notebook_model(content=True)
         return list(model["content"].get("cells", []))
 
@@ -694,7 +729,7 @@ class Notebook(_SDKMixin):
         return self._run_cells(normalized)
 
     def run_all(self) -> Job:
-        cells = self._cell_order()
+        cells = self._cell_order(summary=True)
         code_ids = [cell["id"] for cell in cells if cell.get("cell_type") == CellType.CODE.value]
         return self._run_cells(code_ids)
 
@@ -712,12 +747,12 @@ class Notebook(_SDKMixin):
         return self.runtime.ensure()
 
     def snapshot(self) -> Snapshot:
-        cells = self._cell_order()
+        cells = self._cell_order(summary=True)
         token = _encode_snapshot_token(cells)
         return Snapshot(token=token, timestamp=time.time(), cell_count=len(cells))
 
     def status(self, *, full: bool = False) -> NotebookStatus:
-        cells = self._cell_order()
+        cells = self._cell_order(summary=not full)
         current = Snapshot(
             token=_encode_snapshot_token(cells),
             timestamp=time.time(),
@@ -743,7 +778,7 @@ class Notebook(_SDKMixin):
         )
 
     def diff(self, *, snapshot: Snapshot, full: bool = False) -> NotebookStatus:
-        cells = self._cell_order()
+        cells = self._cell_order(summary=not full)
         current = Snapshot(
             token=_encode_snapshot_token(cells),
             timestamp=time.time(),
@@ -757,7 +792,7 @@ class Notebook(_SDKMixin):
         changed: list[CellStatus] = []
 
         for cell in cells:
-            cell_id = cell.get("id")
+            cell_id = str(cell["id"])
             current_entry = current_by_id[cell_id]
             baseline_entry = baseline_by_id.get(cell_id)
             change_kinds: list[ChangeKind] = []
@@ -1123,7 +1158,10 @@ def _new_notebook_model() -> dict[str, Any]:
 
 
 def _generated_cell_id() -> str:
-    return hashlib.sha1(f"{time.time_ns()}".encode()).hexdigest()[:12]
+    return hashlib.sha1(
+        f"{time.time_ns()}".encode(),
+        usedforsecurity=False,
+    ).hexdigest()[:12]
 
 
 def _control_plane(config: _Config) -> _ControlPlane:
@@ -1150,36 +1188,6 @@ def _validate_position(*, before: str | None, after: str | None) -> None:
         raise HypernoteError("Specify only one of before= or after=")
 
 
-def _resolve_insert_index(
-    cells: list[dict[str, Any]],
-    *,
-    before: str | None,
-    after: str | None,
-) -> int:
-    if before is None and after is None:
-        return len(cells)
-    if before is not None:
-        return _find_cell_index(cells, before)
-    return _find_cell_index(cells, after) + 1
-
-
-def _find_cell_index(cells: list[dict[str, Any]], cell_id: str) -> int:
-    for index, cell in enumerate(cells):
-        if cell.get("id") == cell_id:
-            return index
-    raise CellNotFoundError(cell_id)
-
-
-def _assign_position_keys(cells: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    for index, cell in enumerate(cells):
-        metadata = dict(cell.get("metadata") or {})
-        hypernote_meta = dict(metadata.get("hypernote") or {})
-        hypernote_meta["position_key"] = f"{index:09d}"
-        metadata["hypernote"] = hypernote_meta
-        cell["metadata"] = metadata
-    return cells
-
-
 def _cell_source(cell: dict[str, Any]) -> str:
     source = cell.get("source", "")
     if isinstance(source, list):
@@ -1195,17 +1203,11 @@ def _snapshot_cells(cells: list[dict[str, Any]]) -> tuple[_SnapshotCell, ...]:
         order = hypernote_meta.get("position_key", f"{index:09d}")
         entries.append(
             _SnapshotCell(
-                id=cell["id"],
+                id=str(cell["id"]),
                 type=cell.get("cell_type", CellType.CODE.value),
                 order=order,
-                source_hash=_sha256(_cell_source(cell)),
-                outputs_hash=_sha256(
-                    json.dumps(
-                        cell.get("outputs", []),
-                        sort_keys=True,
-                        default=str,
-                    )
-                ),
+                source_hash=str(cell.get("source_hash") or _hash_text(_cell_source(cell))),
+                outputs_hash=str(cell.get("outputs_hash") or _hash_json(cell.get("outputs", []))),
                 execution_count=cell.get("execution_count"),
             )
         )
@@ -1227,77 +1229,6 @@ def _decode_snapshot_token(token: str) -> tuple[_SnapshotCell, ...]:
         raise HypernoteError("Invalid snapshot token") from exc
 
 
-def _sha256(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
-
-
-def _normalize_preview_text(value: str, *, preserve_lines: bool = False) -> str:
-    text = ANSI_ESCAPE_RE.sub("", value)
-    if preserve_lines:
-        return text
-    return " ".join(text.split())
-
-
-def _truncate_text(
-    value: str | None,
-    *,
-    limit: int,
-    full: bool = False,
-    preserve_lines: bool = False,
-) -> tuple[str | None, dict[str, Any] | None]:
-    if value is None:
-        return None, None
-    normalized = _normalize_preview_text(value, preserve_lines=preserve_lines)
-    if full or limit <= 0 or len(normalized) <= limit:
-        return normalized, None
-    truncated = normalized[: max(limit - 1, 0)].rstrip()
-    if truncated and len(normalized) > len(truncated):
-        truncated = f"{truncated}…"
-    return truncated, {"truncated": True, "total_chars": len(normalized)}
-
-
-def _render_text_preview(
-    value: str | None,
-    *,
-    limit: int,
-    full: bool = False,
-    preserve_lines: bool = False,
-) -> dict[str, Any]:
-    text, truncation = _truncate_text(
-        value,
-        limit=limit,
-        full=full,
-        preserve_lines=preserve_lines,
-    )
-    payload: dict[str, Any] = {"text": text}
-    if truncation is not None:
-        payload.update(truncation)
-    return payload
-
-
-def _output_text(output: dict[str, Any]) -> str:
-    if output.get("output_type") == "stream":
-        text_value = output.get("text", "")
-        if isinstance(text_value, list):
-            return "".join(str(part) for part in text_value)
-        return str(text_value)
-    if output.get("output_type") == "error":
-        traceback = output.get("traceback") or ()
-        if traceback:
-            return "\n".join(str(line) for line in traceback)
-        return f"{output.get('ename', 'Error')}: {output.get('evalue', '')}".strip()
-    data = output.get("data")
-    if isinstance(data, dict):
-        if "text/plain" in data:
-            text_value = data["text/plain"]
-            if isinstance(text_value, list):
-                return "".join(str(part) for part in text_value)
-            return str(text_value)
-    if "text" in output:
-        return str(output["text"])
-    return _normalize_preview_text(json.dumps(output, default=str))
-
-
 def _build_cell_status(
     cell: dict[str, Any],
     *,
@@ -1313,74 +1244,17 @@ def _build_cell_status(
         changed=changed,
         change_kinds=change_kinds,
         source=source if full else _truncate(source, SUMMARY_SOURCE_CHARS),
-        outputs=tuple(outputs) if full else tuple(_summarize_output(output) for output in outputs),
+        outputs=(
+            tuple(outputs)
+            if full or all(_is_summarized_output(output) for output in outputs)
+            else tuple(_summarize_output(output) for output in outputs)
+        ),
         execution_count=cell.get("execution_count"),
     )
 
 
-def _summarize_output(
-    output: dict[str, Any],
-    *,
-    max_chars: int = SUMMARY_OUTPUT_TEXT_CHARS,
-    full_output: bool = False,
-    preserve_lines: bool = False,
-) -> dict[str, Any]:
-    summary = {"output_type": output.get("output_type", "unknown")}
-    text_payload = _render_text_preview(
-        _output_text(output),
-        limit=max_chars,
-        full=full_output,
-        preserve_lines=preserve_lines,
-    )
-    summary["text"] = text_payload["text"]
-    if text_payload.get("truncated"):
-        summary["truncated"] = True
-        summary["total_chars"] = text_payload["total_chars"]
-        summary["hint"] = (
-            f"truncated, {text_payload['total_chars']} chars total; "
-            "use --full-output to see complete text"
-        )
-    if output.get("output_type") == "stream":
-        summary["name"] = output.get("name")
-    if output.get("output_type") == "error":
-        summary["ename"] = output.get("ename")
-        summary["evalue"] = output.get("evalue")
-    data = output.get("data")
-    if isinstance(data, dict):
-        summary["data_keys"] = sorted(data.keys())
-    return summary
-
-
 def _has_error_output(outputs: Iterable[dict[str, Any]]) -> bool:
     return any(output.get("output_type") == "error" for output in outputs)
-
-
-def _is_summarized_output(output: dict[str, Any]) -> bool:
-    """True when an output came from _summarize_output rather than raw nbformat.
-
-    The summary-first status (`nb.status()` without ``full=True``) replaces every
-    output with a truncated preview. Those previews carry tell-tale fields that
-    raw nbformat outputs never have, and they drop the raw fields each output
-    type must have (a ``data`` dict for display outputs, a ``traceback`` list for
-    errors). We refuse to export them as MIME bundles so a clipped preview is
-    never handed back as if it were intact data.
-    """
-    output_type = output.get("output_type")
-    # Rich display outputs lose their `data` dict (replaced by `data_keys`).
-    if "data_keys" in output:
-        return True
-    # Any clipped preview (stream/error/display) carries truncation markers.
-    if output.get("truncated") is True or "total_chars" in output:
-        return True
-    # Display outputs must carry a raw `data` dict; summaries do not.
-    if output_type in {"display_data", "execute_result", "update_display_data"} and not isinstance(
-        output.get("data"), dict
-    ):
-        return True
-    # Errors must carry the raw `traceback` list; summaries drop it for a preview.
-    if output_type == "error" and "traceback" not in output:
-        return True
-    return False
 
 
 def _require_raw_outputs(outputs: Iterable[dict[str, Any]]) -> None:
@@ -1405,7 +1279,7 @@ def _safe_file_stem(value: str) -> str:
         return stem or "cell"
     # Sanitizing is lossy (e.g. "cell/1" and "cell:1" both -> "cell-1"), so append
     # a stable hash of the original id to keep distinct cells from colliding.
-    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(value.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
     base = stem.strip("-") or "cell"
     return f"{base}-{digest}"
 
@@ -1430,8 +1304,7 @@ def _output_mime_bundle(
         raw_data = output.get("data")
         if isinstance(raw_data, dict):
             data = {
-                mime_type: _joined_data_content(content)
-                for mime_type, content in raw_data.items()
+                mime_type: _joined_data_content(content) for mime_type, content in raw_data.items()
             }
     bundle: dict[str, Any] = {
         "output_type": output_type,

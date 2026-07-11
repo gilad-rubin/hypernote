@@ -15,6 +15,7 @@ Jupyter owns notebook truth:
 Hypernote owns a thin control plane:
 
 - public SDK in `src/hypernote/sdk.py`
+- dependency-light output summary contract in `src/hypernote/observation.py`
 - public errors in `src/hypernote/errors.py`
 - agent-first CLI in `src/hypernote/cli/main.py`
 - execution orchestration and shared-document mutation in `src/hypernote/execution_orchestrator.py`
@@ -78,6 +79,8 @@ Default CLI contract:
 - explicit streaming only through `--watch` or `--stream-json`
 - summary-first read payloads should come from SDK-backed observation helpers,
   not CLI-only formatting rules
+- compact status/cat reads must be bounded at the server before HTTP
+  serialization; raw output requires an explicit full or MIME path
 - `setup doctor` is the default local reachability check
 - `setup serve` is the local bootstrap path when no Hypernote API is reachable
 - `setup doctor --path PATH` is the preferred first diagnostic when
@@ -99,6 +102,12 @@ Default CLI contract:
   writes.
 - Runtime creation must honor the requested kernel first, otherwise notebook
   metadata `kernelspec.name`, otherwise `python3`.
+- The execution orchestrator owns every background job task until completion
+  and drains those tasks before runtime shutdown.
+- `setup serve` is local-only. Keep its bind address on loopback and do not
+  disable Jupyter's XSRF protection.
+- Hypernote's restart integration depends on pinned nbmodel internals. Missing
+  required private attributes are a startup error, not a degraded warning.
 - Keep control-plane state ephemeral. Do not add durable job history unless the
   product explicitly needs it.
 - Our system is part of done. After every meaningful change, update the relevant
@@ -128,6 +137,13 @@ For `src/hypernote/sdk.py` or `src/hypernote/errors.py`:
 - prefer adding reusable observation helpers on `NotebookStatus` / `CellStatus`
   over adding CLI-only shaping logic
 - update `docs/sdk.md`
+
+For `src/hypernote/observation.py`:
+
+- keep it dependency-light so both HTTP handlers and the synchronous SDK can
+  use one output-summary contract
+- preserve truthful original text and per-MIME size fields when previews clip
+- verify exact snapshot/diff hashes remain independent of preview length
 
 For `src/hypernote/cli/main.py`:
 
@@ -178,6 +194,7 @@ Minimum checks for most changes:
 
 ```bash
 uv run ruff check src/hypernote tests
+uv run pyright
 uv run python -m pytest -q
 ```
 

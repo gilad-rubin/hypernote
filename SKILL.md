@@ -51,8 +51,11 @@ or JupyterLab collaboration behavior is failing.
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 ```
 
-`setup serve` is a foreground process. Agents that need to keep working should
-background it and redirect logs. The default address is `http://127.0.0.1:8888`.
+`setup serve` is a local-only foreground process: it accepts loopback hosts and
+refuses LAN or public bind addresses. Jupyter generates an authentication token;
+later Hypernote commands discover it from the matching local server. Agents that
+need to keep working should background it and redirect logs. The default address
+is `http://127.0.0.1:8888`.
 Omit `--no-browser` when the user wants JupyterLab opened as part of setup; use
 `--no-browser` only for quiet headless automation or when you will open a
 specific notebook URL yourself.
@@ -146,7 +149,8 @@ Use these compact paths before reaching for `--help` or broad notebook reads.
 For agent loops, add `--brief` to `create`, `ix`, `exec`, `status`,
 `edit replace`, and focused `cat` reads when you want the cell result without
 command hints, snapshot tokens, raw output payloads, or per-cell batch chatter.
-`--brief` still preserves `output_preview`; use the full command or
+Those previews are bounded by the server before HTTP transport. `--brief` still
+preserves `output_preview`; use
 `cat --output CELL_ID --brief --full-output` when the preview is not enough.
 
 - **Iterative multi-line work:** `create --empty`, then pipe each substantial
@@ -201,8 +205,35 @@ command hints, snapshot tokens, raw output payloads, or per-cell batch chatter.
   ```
 - **SDK happy path:** use one short Python script that connects, inserts,
   runs, waits, and prints `nb.status().summary`. Use `nb.status(full=True)` only
-  when you need full source/output details. For proof of a single cell's output,
-  call `nb.status().cell(cell.id).output_preview(full_output=True)`.
+  when you need full source/output details. Default status summaries include
+  truthful truncation and per-MIME size metadata without transferring raw rich
+  output.
+
+## sp in notebooks
+
+Superposition's `sp` package (the `superposition` repo) runs cleanly inside a
+notebook kernel with a two-line preamble — no hand-rolled worker-thread helper
+needed:
+
+```python
+from dotenv import load_dotenv
+load_dotenv()  # repo .env, e.g. OPENAI_API_KEY
+
+import sp
+sp.use_workspace("<repo_root>/.sp/notebooks/<demo-name>")  # records/ + kb/ subfolders
+```
+
+`sp.use_workspace(root)` sets `SP_RECORDS_DIR`/`SP_KB_ROOT` under `root` and
+resets `sp`'s cached store/registry, so every following `sp` call — including
+plain synchronous ones like `sp.run(...)` — lands in that scratch workspace.
+Nothing is created eagerly; the records store and each Knowledge Base folder
+are born lazily on first write.
+
+`sp.run(...)` is loop-safe: call it directly from a notebook cell exactly as
+you would from a plain script. It detects the kernel's already-running
+asyncio loop and executes off it on a worker thread automatically — there is
+no `run_sync` helper to define yourself and no need to reach for `sp.arun`
+just because you are in a kernel.
 
 ## Core Workflow
 
@@ -295,7 +326,7 @@ know exactly where to resume. Cells after the halt point were never inserted int
 3. Use heredoc or `--source-file` for multi-line cells. Never pass multi-line code through `-s`.
 4. Prefer the SDK and CLI over raw HTTP for notebook operation.
 5. Treat Jupyter shared documents as the source of truth. Open or closed JupyterLab tabs should show the same notebook result.
-6. For agents, prefer `--brief` output unless you intentionally need the fuller JSON payload.
+6. For agents, prefer `--brief` output unless you intentionally need the fuller JSON payload. If a JSON result still exceeds the CLI ceiling, read the reported `output_file`; use global `--no-output-limit` only when direct unbounded stdout is intentional.
 7. Start with `hypernote` itself when you need workspace context and the next best action.
 8. Use `--stream-json` only when you plan to watch the process; otherwise it wastes context.
 9. Start the server with `hypernote setup serve` instead of hand-writing Jupyter flags.

@@ -18,6 +18,11 @@ Advanced and contributor docs:
 - [Runtime Model](runtime-model.md)
 - [Browser Regression Spec](browser-regression-spec.md)
 
+Agent workflow docs:
+
+- [`agents/`](agents/) is canon for the issue tracker, triage labels, and domain
+  documentation routing used by engineering skills.
+
 Runtime Model and Browser Regression Spec are for architecture questions and
 browser-visible behavior changes.
 

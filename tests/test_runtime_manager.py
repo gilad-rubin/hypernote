@@ -155,6 +155,18 @@ async def test_gc_stops_idle_detached(manager: RuntimeManager):
     assert room.state == RuntimeState.STOPPED
 
 
+async def test_gc_keeps_idle_detached_runtime_with_active_job(manager: RuntimeManager):
+    room = await manager.ensure_room("nb-1.ipynb")
+    manager.mark_job_started("nb-1.ipynb", "job-1")
+    room.last_activity -= 20
+
+    stopped = await manager.gc_sweep()
+
+    assert room.room_id not in stopped
+    assert room.state == RuntimeState.LIVE_DETACHED
+    assert room.active_jobs == {"job-1"}
+
+
 async def test_get_runtime_status_for_missing_notebook(manager: RuntimeManager):
     status = await manager.get_runtime_status("missing.ipynb")
     assert status["state"] == RuntimeState.STOPPED.value

@@ -13,6 +13,7 @@ from jupyter_server.base.handlers import APIHandler
 
 from hypernote.actor_ledger import ActorType, JobStatus
 from hypernote.execution_orchestrator import ExecutionOrchestrator
+from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS
 from hypernote.runtime_manager import RuntimeKernelMismatchError
 
 
@@ -27,9 +28,7 @@ class BaseHypernoteHandler(APIHandler):
         actor_id = self.request.headers.get("X-Hypernote-Actor-Id", "anonymous")
         actor_type_str = self.request.headers.get("X-Hypernote-Actor-Type", "human")
         actor_type = (
-            ActorType(actor_type_str)
-            if actor_type_str in {"human", "agent"}
-            else ActorType.HUMAN
+            ActorType(actor_type_str) if actor_type_str in {"human", "agent"} else ActorType.HUMAN
         )
         return actor_id, actor_type
 
@@ -120,8 +119,24 @@ class NotebookCellsHandler(BaseHypernoteHandler):
     @tornado.web.authenticated
     async def get(self, notebook_id: str) -> None:
         notebook_id = self.decode_notebook_id(notebook_id)
+        view = self.get_argument("view", "full")
+        if view not in {"full", "summary"}:
+            raise tornado.web.HTTPError(400, reason="view must be 'full' or 'summary'")
+        try:
+            max_chars = int(self.get_argument("max_chars", "400"))
+        except ValueError as exc:
+            raise tornado.web.HTTPError(400, reason="max_chars must be an integer") from exc
+        if max_chars < 1 or max_chars > MAX_SUMMARY_OUTPUT_CHARS:
+            raise tornado.web.HTTPError(
+                400,
+                reason=f"max_chars must be between 1 and {MAX_SUMMARY_OUTPUT_CHARS}",
+            )
         orch = await self.get_orch()
-        cells = await orch.notebook_accessor.list_cells(notebook_id)
+        cells = await orch.notebook_accessor.list_cells(
+            notebook_id,
+            summary=view == "summary",
+            max_output_chars=max_chars,
+        )
         self.write_json({"cells": cells})
 
     @tornado.web.authenticated
