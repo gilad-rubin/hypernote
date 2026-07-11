@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- The PyPI publish-only job disables setup-uv caching, preventing successful
+  publications from being reported as failed during empty-cache cleanup.
+
 ## 0.6.0 - 2026-07-11
 
 Notebook observation is now bounded before it crosses the server boundary, so

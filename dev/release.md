@@ -127,7 +127,10 @@ The release workflow then, in order (matches
    Reruns tolerate an existing tag only when it already points at the current
    commit.
 9. **Creates or updates the GitHub release** from the tag.
-10. **Publishes** wheel + sdist to PyPI under `PYPI_API_TOKEN` (configured as a GitHub Actions secret).
+10. **Publishes** wheel + sdist to PyPI under `PYPI_API_TOKEN` (configured as a
+    GitHub Actions secret). This upload-only job disables setup-uv caching
+    because it installs no project dependencies and has no cache to restore or
+    save.
 
 Past releases took ~2-3 minutes end-to-end.
 
