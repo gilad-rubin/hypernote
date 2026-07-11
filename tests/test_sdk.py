@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import urllib.parse
 from pathlib import Path
@@ -20,6 +21,7 @@ from hypernote import (
     JobStatus,
     RuntimeStatus,
 )
+from hypernote.observation import summarize_output
 
 
 def _make_transport():
@@ -69,6 +71,41 @@ def _make_transport():
         if (
             path.startswith("/hypernote/api/notebooks/")
             and path.endswith("/cells")
+            and method == "GET"
+        ):
+            notebook_path = urllib.parse.unquote(
+                path.removeprefix("/hypernote/api/notebooks/").removesuffix("/cells")
+            )
+            notebook = state["notebooks"][notebook_path]
+            max_chars = int(request.url.params.get("max_chars", "400"))
+            cells = []
+            for index, cell in enumerate(notebook["cells"]):
+                source = cell.get("source", "")
+                if isinstance(source, list):
+                    source = "".join(source)
+                outputs = cell.get("outputs", [])
+                cells.append(
+                    {
+                        "id": cell["id"],
+                        "type": cell.get("cell_type", "code"),
+                        "source": source,
+                        "index": index,
+                        "execution_count": cell.get("execution_count"),
+                        "outputs": [
+                            summarize_output(output, max_chars=max_chars) for output in outputs
+                        ],
+                        "metadata": cell.get("metadata", {}),
+                        "source_hash": hashlib.sha256(str(source).encode()).hexdigest(),
+                        "outputs_hash": hashlib.sha256(
+                            json.dumps(outputs, sort_keys=True, default=str).encode()
+                        ).hexdigest(),
+                    }
+                )
+            return httpx.Response(200, request=request, json={"cells": cells})
+
+        if (
+            path.startswith("/hypernote/api/notebooks/")
+            and path.endswith("/cells")
             and method == "POST"
         ):
             notebook_path = urllib.parse.unquote(
@@ -79,13 +116,10 @@ def _make_transport():
             cells = notebook["cells"]
             index = len(cells)
             if payload.get("before"):
-                index = next(
-                    i for i, cell in enumerate(cells) if cell["id"] == payload["before"]
-                )
+                index = next(i for i, cell in enumerate(cells) if cell["id"] == payload["before"])
             elif payload.get("after"):
                 index = (
-                    next(i for i, cell in enumerate(cells) if cell["id"] == payload["after"])
-                    + 1
+                    next(i for i, cell in enumerate(cells) if cell["id"] == payload["after"]) + 1
                 )
             cells.insert(
                 index,
@@ -125,9 +159,7 @@ def _make_transport():
                 index = len(cells)
                 if payload.get("before"):
                     index = next(
-                        i
-                        for i, existing in enumerate(cells)
-                        if existing["id"] == payload["before"]
+                        i for i, existing in enumerate(cells) if existing["id"] == payload["before"]
                     )
                 elif payload.get("after"):
                     index = (
@@ -324,6 +356,103 @@ def test_status_and_diff():
     assert len(diff.cells) == 1
     assert diff.cells[0].changed is True
     assert diff.cells[0].change_kinds
+
+
+def test_summary_reads_use_cells_endpoint_and_preserve_exact_output_hashes():
+    requests: list[httpx.Request] = []
+    state = {"outputs_hash": "hash-before"}
+    summary_text = ("first line\nsecond line\n" * 9).rstrip()
+    raw_cell = {
+        "id": "cell-a",
+        "cell_type": "code",
+        "source": "display(value)",
+        "execution_count": 1,
+        "metadata": {"hypernote": {"position_key": "000000000"}},
+        "outputs": [
+            {
+                "output_type": "display_data",
+                "data": {"text/plain": "same preview", "text/html": "raw payload"},
+                "metadata": {},
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/document"):
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "path": "tmp/summary.ipynb",
+                    "type": "notebook",
+                    "content": {"cells": [raw_cell]},
+                },
+            )
+        if request.url.path.endswith("/cells"):
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "cells": [
+                        {
+                            "id": "cell-a",
+                            "type": "code",
+                            "source": "display(value)",
+                            "execution_count": 1,
+                            "metadata": {"hypernote": {"position_key": "000000000"}},
+                            "outputs": [
+                                {
+                                    "output_type": "display_data",
+                                    "text": summary_text,
+                                    "summarized": True,
+                                    "data_keys": ["text/html", "text/plain"],
+                                    "data_sizes": {"text/html": 11, "text/plain": 12},
+                                },
+                                summarize_output(
+                                    {
+                                        "output_type": "stream",
+                                        "name": "stdout",
+                                        "text": "first\nsecond\n",
+                                    },
+                                    max_chars=400,
+                                    preserve_lines=True,
+                                ),
+                            ],
+                            "source_hash": "source-hash",
+                            "outputs_hash": state["outputs_hash"],
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith("/runtime"):
+            return httpx.Response(200, request=request, json={"state": "stopped"})
+        raise AssertionError(f"Unhandled request: {request.method} {request.url}")
+
+    nb = hypernote.connect(
+        "tmp/summary.ipynb",
+        server="http://test",
+        transport=httpx.MockTransport(handler),
+    )
+    requests.clear()
+
+    snapshot = nb.snapshot()
+    status = nb.status()
+
+    assert status.cells[0].outputs[0]["data_sizes"]["text/html"] == 11
+    assert status.cells[0].outputs[0]["text"] == summary_text
+    assert status.cells[0].output_payload()["outputs"][0]["text"] == summary_text
+    assert status.cells[0].output_payload()["outputs"][1]["text"] == "first\nsecond\n"
+    assert any(
+        request.url.path.endswith("/cells") and request.url.params.get("view") == "summary"
+        for request in requests
+    )
+    assert not any(request.url.path.endswith("/document") for request in requests)
+
+    state["outputs_hash"] = "hash-after"
+    diff = nb.diff(snapshot=snapshot)
+
+    assert diff.cells[0].change_kinds == (ChangeKind.OUTPUT_CHANGED,)
 
 
 def test_status_compact_dict_and_cell_helpers():
@@ -604,9 +733,7 @@ def test_error_output_mime_bundle_carries_traceback_and_metadata():
 
     bundles = nb.status(full=True).cell(cell.id).output_mime_bundles()
 
-    assert bundles[0]["data"]["text/plain"] == (
-        "Traceback\nZeroDivisionError: division by zero"
-    )
+    assert bundles[0]["data"]["text/plain"] == ("Traceback\nZeroDivisionError: division by zero")
     assert bundles[0]["metadata"]["ename"] == "ZeroDivisionError"
     assert bundles[0]["metadata"]["evalue"] == "division by zero"
 

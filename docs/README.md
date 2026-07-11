@@ -18,6 +18,12 @@ Advanced and contributor docs:
 - [Runtime Model](runtime-model.md)
 - [Browser Regression Spec](browser-regression-spec.md)
 
+Intent and delivery docs:
+
+- [`prd/`](prd/) contains numbered implementation specs. A PRD's `status`
+  header records whether it is ready, in progress, blocked, or done; it is not
+  evidence of shipped behavior.
+
 Runtime Model and Browser Regression Spec are for architecture questions and
 browser-visible behavior changes.
 

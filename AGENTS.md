@@ -27,8 +27,9 @@ Use the notebook path the task actually needs. The `tmp/demo-...` path above is
 only a disposable example for tests and agent smoke checks.
 
 `--brief` keeps cell `output_preview` while omitting command hints, snapshot
-tokens, and bulky raw output payloads. If the preview is too small, use a
-focused read instead of reading the whole notebook:
+tokens, and bulky raw output payloads. Compact status/cat previews are bounded
+by the server before HTTP transport. If the preview is too small, use a focused
+explicit raw read instead of reading the whole notebook:
 
 ```bash
 uv run hypernote cat "$notebook_path" --output CELL_ID --brief --full-output

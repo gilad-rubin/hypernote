@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -35,6 +36,7 @@ from hypernote import (
     RuntimeUnavailableError,
     connect,
 )
+from hypernote.observation import output_text
 from hypernote.sdk import (
     DEFAULT_READ_OUTPUT_CHARS,
     IMAGE_MIME_EXTENSIONS,
@@ -57,6 +59,8 @@ HYPERNOTE_YSTORE_CLASS = "jupyter_server_ydoc.stores.TempFileYStore"
 DEFAULT_SOURCE_PREVIEW_CHARS = 120
 DEFAULT_OUTPUT_PREVIEW_CHARS = DEFAULT_READ_OUTPUT_CHARS
 DEFAULT_TAIL_OUTPUT_CHARS = DEFAULT_READ_OUTPUT_CHARS
+DEFAULT_JSON_OUTPUT_LIMIT_BYTES = 2 * 1024 * 1024
+JSON_OUTPUT_PREVIEW_CHARS = 512
 HOME_NOTEBOOK_LIMIT = 5
 LAB_COLLABORATION_EXTENSION = "@jupyter/collaboration-extension"
 LAB_DOCPROVIDER_EXTENSION = "@jupyter/docprovider-extension"
@@ -76,6 +80,7 @@ class CLIConfig:
     actor_id: str
     actor_type: str
     timeout: float
+    json_output_limit_bytes: int | None
 
 
 def _cli_errors(func):
@@ -111,7 +116,29 @@ def _pretty_json(data: Any) -> str:
 
 
 def _echo_json(data: Any, *, pretty: bool = False) -> None:
-    click.echo(_pretty_json(data) if pretty else _compact_json(data))
+    rendered = _pretty_json(data) if pretty else _compact_json(data)
+    encoded = rendered.encode("utf-8")
+    ctx = click.get_current_context(silent=True)
+    config = None if ctx is None else (ctx.find_root().obj or {}).get("config")
+    limit = None if config is None else config.json_output_limit_bytes
+    if limit is not None and len(encoded) > limit:
+        output_dir = Path.cwd() / "tmp"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"hypernote-output-{uuid.uuid4().hex}.json"
+        output_path.write_text(rendered + "\n", encoding="utf-8")
+        rendered = _compact_json(
+            {
+                "output_limited": True,
+                "output_bytes": len(encoded),
+                "output_file": str(output_path.resolve()),
+                "preview": rendered[:JSON_OUTPUT_PREVIEW_CHARS],
+                "hint": (
+                    "Full JSON was written to output_file. Pass --no-output-limit "
+                    "before the subcommand to emit it directly."
+                ),
+            }
+        )
+    click.echo(rendered)
 
 
 def _append_hints(payload: dict[str, Any], hints: list[str] | None) -> dict[str, Any]:
@@ -241,10 +268,6 @@ def _status_to_dict(status: NotebookStatus) -> dict[str, Any]:
 
 def _runtime_to_dict(runtime: Runtime) -> dict[str, Any]:
     return runtime.to_dict()
-
-
-def _job_to_dict(job: Job) -> dict[str, Any]:
-    return job.to_dict()
 
 
 def _snapshot_from_status(status: NotebookStatus) -> str:
@@ -422,7 +445,7 @@ def _build_cat_payload(
     mime_cell_id: str | None = None,
     save_images_dir: str | None = None,
 ) -> dict[str, Any]:
-    status = notebook.status(full=True)
+    status = notebook.status(full=bool(full_output or mime_cell_id or save_images_dir))
     saved_images: list[str] | None = None
     if save_images_dir is not None:
         focused_cell_id = mime_cell_id or output_cell_id or tail_output_cell_id or cell_id
@@ -496,65 +519,6 @@ def _build_cat_payload(
     if saved_images is not None:
         payload["saved_images"] = saved_images
     return payload
-
-
-def _hinted_result(data: dict[str, Any], *hints: str | None) -> dict[str, Any]:
-    filtered = [hint for hint in hints if hint]
-    if filtered:
-        data["hints"] = filtered
-    return data
-
-
-def _home_notebooks() -> list[Path]:
-    candidates = list(Path.cwd().glob("*.ipynb"))
-    tmp_dir = Path.cwd() / "tmp"
-    if tmp_dir.exists():
-        candidates.extend(tmp_dir.glob("*.ipynb"))
-    unique: dict[str, Path] = {}
-    for path in candidates:
-        unique.setdefault(str(path.relative_to(Path.cwd())), path)
-    return [unique[key] for key in sorted(unique)]
-
-
-def _build_home_payload(ctx: click.Context) -> dict[str, Any]:
-    cfg = _ctx_config(ctx)
-    payload: dict[str, Any] = {
-        "command": "home",
-        "bin": Path(sys.argv[0]).name,
-        "server": cfg.server,
-        "cwd": str(Path.cwd()),
-    }
-
-    control = _sdk_control(ctx)
-    jobs: list[dict[str, Any]] = []
-    server_reachable = False
-    server_error: str | None = None
-    try:
-        jobs_payload = control.list_jobs()
-        server_reachable = True
-        jobs = list(jobs_payload.get("jobs", []))
-    except Exception as exc:  # pragma: no cover - exercised via CLI output
-        server_error = str(exc)
-
-    notebooks = _home_notebooks()
-    payload["server_reachable"] = server_reachable
-    payload["jobs_count"] = len(jobs)
-    payload["notebooks_count"] = len(notebooks)
-    payload["notebooks"] = [str(path.relative_to(Path.cwd())) for path in notebooks[:5]]
-    if server_error is not None:
-        payload["server_error"] = server_error
-
-    first_notebook = payload["notebooks"][0] if payload["notebooks"] else None
-    hints = [
-        f"Run `hypernote status {first_notebook}` to inspect notebook state"
-        if first_notebook
-        else "Run `hypernote create tmp/demo.ipynb --empty` to start a new notebook",
-        f"Run `hypernote ix {first_notebook} -s 'print(42)'` to insert and run a code cell"
-        if first_notebook
-        else "Run `hypernote ix tmp/demo.ipynb -s 'print(42)'` after creating a notebook",
-        "Run `hypernote setup doctor` to verify server and kernelspec health",
-    ]
-    return _hinted_result(payload, *hints)
 
 
 def _lab_extension_status(extensions: list[dict[str, Any]], name: str) -> str:
@@ -645,22 +609,6 @@ def _duplicate_servers_for_workspace(server: str, workspace_root: Path) -> list[
     return duplicates
 
 
-def _human_status(status: NotebookStatus, *, full: bool = False) -> str:
-    lines = [_status_summary(status).get("headline", status.summary)]
-    if full:
-        for cell in status.cells:
-            change_suffix = ""
-            if cell.change_kinds:
-                kinds = ", ".join(kind.value for kind in cell.change_kinds)
-                change_suffix = f" [{kinds}]"
-            lines.append(
-                f"- {cell.id} ({cell.type.value}) exec={cell.execution_count}{change_suffix}"
-            )
-            if cell.source:
-                lines.append(f"  {cell.source}")
-    return "\n".join(lines)
-
-
 def _human_diff(status: NotebookStatus, *, full: bool = False) -> str:
     lines = [status.summary]
     for cell in status.cells:
@@ -722,8 +670,7 @@ def _human_cat(data: dict[str, Any]) -> str:
         outputs = cell.get("outputs", [])
         lines.append(f"- {cell['id']} ({cell['type']})")
         lines.append(
-            f"  exec={cell.get('execution_count')} "
-            f"outputs={cell.get('output_count', len(outputs))}"
+            f"  exec={cell.get('execution_count')} outputs={cell.get('output_count', len(outputs))}"
         )
         if "source_preview" in cell:
             lines.append(f"  {cell['source_preview']}")
@@ -791,37 +738,6 @@ def _job_target_cells(raw_target_cells: Any) -> list[str]:
         if isinstance(parsed, list):
             return [str(cell_id) for cell_id in parsed]
     return []
-
-
-def _status_summary(status: NotebookStatus, *, runtime_state: str | None = None) -> dict[str, Any]:
-    cells = tuple(status.cells)
-    code_cells = sum(1 for cell in cells if cell.type == CellType.CODE)
-    markdown_cells = sum(1 for cell in cells if cell.type == CellType.MARKDOWN)
-    executed_cells = sum(1 for cell in cells if cell.execution_count is not None)
-    failed_cells = sum(1 for cell in cells if cell.has_error_output())
-    output_cells = sum(1 for cell in cells if cell.outputs)
-    output_count = sum(len(cell.outputs or ()) for cell in cells)
-    runtime_value = runtime_state or getattr(getattr(status, "runtime", None), "value", None)
-    headline_parts = [
-        f"{Path(status.notebook_path).name}",
-        f"{len(cells)} cells ({code_cells} code, {markdown_cells} markdown)",
-        f"{executed_cells} executed",
-        f"{failed_cells} failed",
-        f"{output_count} outputs",
-    ]
-    if runtime_value:
-        headline_parts.append(f"runtime {runtime_value}")
-    return {
-        "headline": " · ".join(headline_parts),
-        "cell_count": len(cells),
-        "code_cells": code_cells,
-        "markdown_cells": markdown_cells,
-        "executed_cells": executed_cells,
-        "failed_cells": failed_cells,
-        "cells_with_output": output_cells,
-        "output_count": output_count,
-        "runtime": runtime_value,
-    }
 
 
 def _status_hints(path: str, *, snapshot: str | None = None) -> list[str]:
@@ -909,11 +825,7 @@ def _job_result_hints(
             [
                 _job_hint(
                     f"hypernote cat {shlex.quote(path)}"
-                    + (
-                        f" --cell {shlex.quote(first_cell_id)}"
-                        if first_cell_id is not None
-                        else ""
-                    )
+                    + (f" --cell {shlex.quote(first_cell_id)}" if first_cell_id is not None else "")
                 ),
                 _job_hint(f"hypernote status {shlex.quote(path)}"),
                 _job_hint(f"hypernote ix {shlex.quote(path)} -s 'print(42)'"),
@@ -1051,8 +963,8 @@ def _output_deltas(
             and curr.get("output_type") == "stream"
             and prev.get("name") == curr.get("name")
         ):
-            prev_text = str(prev.get("text", ""))
-            curr_text = str(curr.get("text", ""))
+            prev_text = output_text(prev)
+            curr_text = output_text(curr)
             if curr_text.startswith(prev_text) and curr_text != prev_text:
                 deltas.append(
                     {
@@ -1120,7 +1032,7 @@ def _kernelspec_launcher(kernelspec: dict[str, Any]) -> str | None:
 
 
 def _emit_stream_json(payload: dict[str, Any]) -> None:
-    click.echo(_compact_json(payload))
+    _echo_json(payload)
 
 
 def _emit_human_event(payload: dict[str, Any], *, progress: str) -> None:
@@ -1362,6 +1274,18 @@ def _job_result(
     type=click.Choice(["human", "agent"]),
 )
 @click.option("--timeout", default=30.0, show_default=True, type=float)
+@click.option(
+    "--output-limit-bytes",
+    default=DEFAULT_JSON_OUTPUT_LIMIT_BYTES,
+    show_default=True,
+    type=click.IntRange(min=1),
+    help="Spill larger JSON payloads to tmp and emit a bounded pointer",
+)
+@click.option(
+    "--no-output-limit",
+    is_flag=True,
+    help="Disable the JSON stdout ceiling (must appear before the subcommand)",
+)
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -1370,7 +1294,9 @@ def cli(
     actor_id: str,
     actor_type: str,
     timeout: float,
-    ) -> None:
+    output_limit_bytes: int,
+    no_output_limit: bool,
+) -> None:
     """Hypernote agent-first notebook CLI."""
     ctx.ensure_object(dict)
     ctx.obj["config"] = CLIConfig(
@@ -1379,6 +1305,7 @@ def cli(
         actor_id=actor_id,
         actor_type=actor_type,
         timeout=timeout,
+        json_output_limit_bytes=None if no_output_limit else output_limit_bytes,
     )
     if ctx.invoked_subcommand is None and not ctx.resilient_parsing:
         payload = _home_payload(ctx)
@@ -1414,7 +1341,7 @@ def create_cmd(
             {
                 "command": "create",
                 "path": notebook.path,
-                "summary": _status_summary(status),
+                "summary": status.aggregates()["summary"],
             },
             pretty=pretty,
         )
@@ -1424,7 +1351,7 @@ def create_cmd(
             "command": "create",
             "path": notebook.path,
             "snapshot": _snapshot_from_status(status),
-            "summary": _status_summary(status),
+            "summary": status.aggregates()["summary"],
             "status": _status_to_dict(status),
         },
         _dedupe_hints(
@@ -1475,7 +1402,7 @@ def status_cmd(
     brief: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    status = notebook.status(full=False if brief else True)
+    status = notebook.status(full=False if brief else bool(full or full_output))
     if brief:
         _echo_json(_brief_status_payload(status, path=notebook.path), pretty=pretty)
         return
@@ -1590,9 +1517,7 @@ def cat_cmd(
         bool(value) for value in (cell_id, output_cell_id, tail_output_cell_id, mime_cell_id)
     )
     if selected_modes > 1:
-        raise click.ClickException(
-            "Choose only one of --cell, --output, --tail-output, or --mime"
-        )
+        raise click.ClickException("Choose only one of --cell, --output, --tail-output, or --mime")
     notebook = _sdk_notebook(ctx, path)
     payload = _build_cat_payload(
         notebook,
@@ -1876,9 +1801,13 @@ def ix_cmd(
             "inserted_cells": [_cell_payload(cell) for cell in inserted_cells],
             "status": "ok",
         }
-        mode = "pretty" if pretty else _final_output_mode(
-            json_flag=json_flag,
-            human_flag=human_flag,
+        mode = (
+            "pretty"
+            if pretty
+            else _final_output_mode(
+                json_flag=json_flag,
+                human_flag=human_flag,
+            )
         )
         _render_result(
             payload,

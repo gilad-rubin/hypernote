@@ -165,6 +165,41 @@ async def test_document_insert_execute_roundtrip(
     assert inserted_cell["outputs"], "Expected inserted cell outputs to persist"
 
 
+async def test_cells_summary_bounds_rich_outputs_before_http_transport(
+    hypernote_api,
+    jupyter_api,
+):
+    notebook = f"hypernote-summary-{asyncio.get_running_loop().time():.6f}.ipynb"
+    cell = code_cell("rich-cell", "display(value)")
+    cell["execution_count"] = 1
+    cell["outputs"] = [
+        {
+            "output_type": "display_data",
+            "data": {
+                "text/plain": "short preview",
+                "text/html": "<div>" + ("x" * 100_000) + "</div>",
+            },
+            "metadata": {},
+        }
+    ]
+    await create_notebook(jupyter_api, notebook, cell)
+    quoted = urllib.parse.quote(notebook, safe="")
+
+    response = await hypernote_api.get(
+        f"/notebooks/{quoted}/cells",
+        params={"view": "summary", "max_chars": 32},
+    )
+
+    response.raise_for_status()
+    assert len(response.content) < 5_000
+    summarized = response.json()["cells"][0]
+    output = summarized["outputs"][0]
+    assert "data" not in output
+    assert output["text"] == "short preview"
+    assert output["data_sizes"]["text/html"] == 100_011
+    assert len(summarized["outputs_hash"]) == 64
+
+
 async def test_sdk_diff_reports_add_edit_and_execution_changes(
     jupyter_api,
     live_server: LiveServer,
