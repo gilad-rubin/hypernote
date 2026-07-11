@@ -216,7 +216,8 @@ class SharedNotebookAccessor:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
         index = _find_ycell_index(notebook.ycells, cell_id)
-        cell = notebook.ycells.pop(index)
+        cell = notebook.get_cell(index)
+        notebook.ycells.pop(index)
         remaining = [notebook.get_cell(i) for i in range(len(notebook.ycells))]
         target = _resolve_insert_index(remaining, before=before, after=after)
         notebook.ycells.insert(target, notebook.create_ycell(cell))
@@ -300,6 +301,7 @@ class ExecutionOrchestrator:
         self._notebook = notebook_accessor
         self._awaiting_input_signatures: dict[str, str] = {}
         self._resumed_input_signatures: dict[str, str] = {}
+        self._job_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def ledger(self) -> Ledger:
@@ -339,8 +341,18 @@ class ExecutionOrchestrator:
             runtime_id=room.room_id,
         )
         self._runtime_mgr.mark_job_started(notebook_id, job.job_id)
-        asyncio.create_task(self._run_job(job, room, cell_ids, actor_id, actor_type))
+        task = asyncio.create_task(self._run_job(job, room, cell_ids, actor_id, actor_type))
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
         return job
+
+    async def shutdown(self) -> None:
+        """Cancel and drain every job owned by this orchestrator."""
+        tasks = tuple(self._job_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_job(
         self,
@@ -352,7 +364,12 @@ class ExecutionOrchestrator:
     ) -> None:
         async with room.job_lock:
             try:
-                self._require_live_room(job.notebook_id, expected_room_id=room.room_id)
+                room = self._require_live_room(
+                    job.notebook_id,
+                    expected_room_id=room.room_id,
+                )
+                kernel_id = room.kernel_id
+                assert kernel_id is not None
                 await self._ledger.update_job_status(
                     job.job_id,
                     JobStatus.RUNNING,
@@ -361,11 +378,11 @@ class ExecutionOrchestrator:
                 self._runtime_mgr.touch_activity(room.room_id)
 
                 for cell_id in cell_ids:
-                    await self._ensure_kernel_client_ready(room.kernel_id)
+                    await self._ensure_kernel_client_ready(kernel_id)
                     source = await self._notebook.get_cell_source(job.notebook_id, cell_id)
                     document_id = await self._notebook.ensure_document_room(job.notebook_id)
                     request_uid = self._stack.put(
-                        room.kernel_id,
+                        kernel_id,
                         source,
                         {"document_id": document_id, "cell_id": cell_id},
                     )
@@ -373,7 +390,7 @@ class ExecutionOrchestrator:
 
                     result = await self._poll_request(
                         room.room_id,
-                        room.kernel_id,
+                        kernel_id,
                         request_uid,
                         job.job_id,
                     )
@@ -629,6 +646,7 @@ def _resolve_insert_index(
         return len(cells)
     if before is not None:
         return _find_cell_index(cells, before)
+    assert after is not None
     return _find_cell_index(cells, after) + 1
 
 

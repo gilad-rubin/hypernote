@@ -7,8 +7,9 @@ Hypernote's CLI is agent-first:
 - non-TTY: compact final JSON by default
 - explicit streaming only with `--watch` or `--stream-json`
 - JSON payloads larger than 2 MiB spill to `tmp/hypernote-output-*.json` and
-  print a bounded pointer; pass global `--no-output-limit` before the
-  subcommand only when direct unbounded stdout is intentional
+  print a bounded pointer; spill files are readable and writable only by their
+  owner. Pass global `--no-output-limit` before the subcommand only when direct
+  unbounded stdout is intentional
 
 The CLI is a thin client. It requires a running Hypernote-enabled JupyterLab server.
 Its summary-first read surfaces are backed by SDK observation helpers, so CLI

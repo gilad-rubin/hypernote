@@ -71,14 +71,20 @@ class FakeExecutionStack:
         self.input_calls += 1
 
 
+class NeverCompletesExecutionStack(FakeExecutionStack):
+    def get(self, kernel_id: str, request_uid: str) -> None:  # noqa: ARG002
+        return None
+
+
 def make_orchestrator(
     runtime_manager: FakeRuntimeManager,
     ledger: MemoryLedger,
+    execution_stack: FakeExecutionStack | None = None,
 ) -> ExecutionOrchestrator:
     return ExecutionOrchestrator(
         ledger,
         runtime_manager,  # type: ignore[arg-type]
-        FakeExecutionStack(),
+        execution_stack or FakeExecutionStack(),
         FakeNotebookAccessor(),  # type: ignore[arg-type]
     )
 
@@ -94,8 +100,6 @@ async def test_queued_job_keeps_the_runtime_selected_at_queue_time(monkeypatch):
     runtime_manager = FakeRuntimeManager(room)
     ledger = MemoryLedger()
     orchestrator = make_orchestrator(runtime_manager, ledger)
-    scheduled: list[object] = []
-    monkeypatch.setattr(asyncio, "create_task", scheduled.append)
     monkeypatch.setattr(orchestrator, "_ensure_kernel_client_ready", _ready)
 
     job = await orchestrator.queue_execution(
@@ -104,17 +108,14 @@ async def test_queued_job_keeps_the_runtime_selected_at_queue_time(monkeypatch):
         "agent-1",
         ActorType.AGENT,
     )
-    await scheduled[0]  # type: ignore[misc]
-
-    final = await ledger.get_job(job.job_id)
+    final = await _wait_for_job_status(ledger, job.job_id, JobStatus.SUCCEEDED)
     assert runtime_manager.ensure_calls == 1
-    assert final is not None
     assert final.status == JobStatus.SUCCEEDED
     assert final.runtime_id == "room-1"
 
 
 @pytest.mark.asyncio
-async def test_queued_job_rejects_a_replacement_runtime_before_dispatch(monkeypatch):
+async def test_queued_job_rejects_a_replacement_runtime_before_dispatch():
     original_room = NotebookRoom(
         room_id="room-1",
         notebook_id="demo.ipynb",
@@ -124,8 +125,6 @@ async def test_queued_job_rejects_a_replacement_runtime_before_dispatch(monkeypa
     runtime_manager = FakeRuntimeManager(original_room)
     ledger = MemoryLedger()
     orchestrator = make_orchestrator(runtime_manager, ledger)
-    scheduled: list[object] = []
-    monkeypatch.setattr(asyncio, "create_task", scheduled.append)
 
     job = await orchestrator.queue_execution(
         "demo.ipynb",
@@ -139,16 +138,61 @@ async def test_queued_job_rejects_a_replacement_runtime_before_dispatch(monkeypa
         kernel_id="kernel-2",
         state=RuntimeState.LIVE_DETACHED,
     )
-    await scheduled[0]  # type: ignore[misc]
 
-    final = await ledger.get_job(job.job_id)
-    assert final is not None
+    final = await _wait_for_job_status(ledger, job.job_id, JobStatus.FAILED)
     assert final.status == JobStatus.FAILED
     assert orchestrator._stack.put_calls == 0
 
 
+@pytest.mark.asyncio
+async def test_shutdown_cancels_running_jobs_and_releases_the_runtime(monkeypatch):
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    runtime_manager = FakeRuntimeManager(room)
+    ledger = MemoryLedger()
+    orchestrator = make_orchestrator(
+        runtime_manager,
+        ledger,
+        NeverCompletesExecutionStack(),
+    )
+    monkeypatch.setattr(orchestrator, "_ensure_kernel_client_ready", _ready)
+    job = await orchestrator.queue_execution(
+        "demo.ipynb",
+        ["cell-a"],
+        "agent-1",
+        ActorType.AGENT,
+    )
+    for _ in range(10):
+        current = await ledger.get_job(job.job_id)
+        if current is not None and current.status == JobStatus.RUNNING:
+            break
+        await asyncio.sleep(0)
+
+    assert room.active_jobs == {job.job_id}
+    await orchestrator.shutdown()
+
+    assert room.active_jobs == set()
+
+
 async def _ready(kernel_id: str | None) -> None:  # noqa: ARG001
     return None
+
+
+async def _wait_for_job_status(
+    ledger: MemoryLedger,
+    job_id: str,
+    expected: JobStatus,
+):
+    for _ in range(20):
+        job = await ledger.get_job(job_id)
+        if job is not None and job.status == expected:
+            return job
+        await asyncio.sleep(0)
+    raise AssertionError(f"job {job_id} did not reach {expected.value}")
 
 
 @pytest.mark.asyncio

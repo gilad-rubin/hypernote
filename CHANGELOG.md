@@ -17,9 +17,9 @@ boundary.
 - Compact cells reads now return bounded text previews, per-MIME character
   counts, and exact source/output hashes for snapshot and diff correctness.
 - CLI JSON output has a 2 MiB default ceiling: oversized payloads are written
-  beneath disposable `tmp/` storage and stdout receives a bounded pointer.
-  `--no-output-limit` is the explicit escape hatch.
-- Pull requests now run quality checks, Python 3.11-3.13 unit tests,
+  beneath disposable `tmp/` storage with owner-only permissions, and stdout
+  receives a bounded pointer. `--no-output-limit` is the explicit escape hatch.
+- Pull requests now run lint and static type checks, Python 3.11-3.13 unit tests,
   live/browser integration, and an installed-wheel smoke test.
 - `SKILL.md` includes a source-grounded Superposition-in-notebooks recipe.
 
@@ -34,6 +34,9 @@ boundary.
 - Hypernote declares Python 3.11-3.13 support and pins
   `jupyter-server-nbmodel` to the private contract verified by the integration
   suite. Missing required nbmodel internals now fail extension startup.
+- CI actions are pinned to immutable revisions with least-privilege workflow
+  permissions. Release automation now rejects an unprepared version instead of
+  editing and pushing source outside the release PR.
 
 ### Fixed
 
@@ -44,6 +47,8 @@ boundary.
 - List-form Jupyter stream output emits only the newly appended suffix.
 - Queued execution and stdin replies reject a disappeared or replacement
   runtime instead of silently creating or rebinding to a kernel.
+- The execution orchestrator now owns background job tasks and drains them at
+  shutdown, preventing garbage-collected jobs and permanently active runtimes.
 - `cat --full-output` no longer raises `NameError` for long ANSI-decorated text.
 - `hypernote.__version__` now reflects the installed package metadata instead
   of a stale hard-coded value.

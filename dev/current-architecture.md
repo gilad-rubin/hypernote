@@ -20,7 +20,8 @@ Jupyter shared document + kernel/session primitives
 - The CLI is a thin shell over the SDK.
 - `setup serve` is the CLI bootstrap path for starting a local Hypernote-enabled
   JupyterLab server. It rejects non-loopback bind addresses and leaves Jupyter's
-  XSRF protection enabled.
+  token authentication and XSRF protection enabled. CLI commands discover a
+  generated token only from the matching local Jupyter runtime entry.
 - Notebook reads and writes must go through the shared-document path.
 - Execution must resolve cell source from the same document model the UI sees.
 - Servers launched by `setup serve` use Jupyter's temporary RTC collaboration journal;
@@ -40,6 +41,8 @@ Jupyter shared document + kernel/session primitives
   notebook metadata kernelspec, otherwise `python3`
 - Hypernote must not silently reuse a live runtime if the notebook now targets a different kernel
 - a detached runtime with active jobs is never eligible for idle collection
+- queued jobs remain strongly owned by the execution orchestrator until they
+  finish, and extension shutdown drains them before runtime cleanup
 - interrupt and stdin require an existing live runtime; control operations do
   not create replacement kernels
 
@@ -58,8 +61,9 @@ does not transport those outputs and truncate them afterward:
    `--full-output` retain the raw path.
 
 The CLI adds a separate last-resort stdout guard. JSON over 2 MiB is written to
-the disposable workspace `tmp/` directory and stdout receives a pointer
-envelope. Global `--no-output-limit` is the explicit escape hatch.
+the disposable workspace `tmp/` directory with owner-only file permissions, and
+stdout receives a pointer envelope. Global `--no-output-limit` is the explicit
+escape hatch.
 
 Pure preview and MIME-size shaping lives in `hypernote.observation`, shared by
 the server and SDK. The CLI does not own a parallel summary contract.
