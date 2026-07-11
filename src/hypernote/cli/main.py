@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import json
 import os
 import shlex
@@ -161,6 +162,16 @@ def _server_host_port(server: str) -> tuple[str, int]:
     return host, 8888
 
 
+def _server_url(host: str, port: int) -> str:
+    normalized = host.strip().strip("[]")
+    try:
+        is_ipv6 = ipaddress.ip_address(normalized).version == 6
+    except ValueError:
+        is_ipv6 = False
+    authority = f"[{normalized}]:{port}" if is_ipv6 else f"{normalized}:{port}"
+    return urllib.parse.urlunsplit(("http", authority, "", "", ""))
+
+
 def _require_jupyterlab() -> None:
     for module_name, package_name in REQUIRED_JUPYTERLAB_STACK:
         if importlib.util.find_spec(module_name) is not None:
@@ -183,14 +194,14 @@ def _serve_command(
     cmd = [sys.executable, "-m", "jupyterlab"]
     if no_browser:
         cmd.append("--no-browser")
+    if token:
+        cmd.append(f"--IdentityProvider.token={token}")
     cmd.extend(
         [
             f"--ServerApp.ip={host}",
             f"--ServerApp.port={port}",
             "--ServerApp.port_retries=0",
-            f"--ServerApp.token={token}",
             "--ServerApp.password=",
-            "--ServerApp.disable_check_xsrf=True",
             f"--ServerApp.root_dir={root}",
             f"--ServerApp.jpserver_extensions={HYPERNOTE_EXTENSION_FLAGS}",
             f"--YDocExtension.ystore_class={HYPERNOTE_YSTORE_CLASS}",
@@ -205,7 +216,7 @@ def _sdk_notebook(ctx: click.Context, path: str, *, create: bool = False) -> Not
         path,
         create=create,
         server=cfg.server,
-        token=cfg.token,
+        token=_resolved_token(cfg),
         actor_id=cfg.actor_id,
         actor_type=cfg.actor_type,
         timeout=cfg.timeout,
@@ -217,7 +228,7 @@ def _sdk_control(ctx: click.Context):
     return _control_plane(
         _Config(
             server=cfg.server,
-            token=cfg.token,
+            token=_resolved_token(cfg),
             actor_id=cfg.actor_id,
             actor_type=cfg.actor_type,
             timeout=cfg.timeout,
@@ -550,9 +561,15 @@ def _append_warning(report: dict[str, object], warning: str) -> None:
 
 
 def _normalized_host(host: str | None) -> str:
-    if host in {None, "", "localhost", "::1"}:
-        return "127.0.0.1"
-    return host
+    normalized = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not normalized or normalized == "localhost":
+        return "loopback"
+    try:
+        if ipaddress.ip_address(normalized).is_loopback:
+            return "loopback"
+    except ValueError:
+        pass
+    return normalized
 
 
 def _hosts_match(configured_host: str, running_host: str) -> bool:
@@ -571,6 +588,36 @@ def _server_matches_url(server: str, running_server: dict[str, Any]) -> bool:
     configured_port = configured.port or (443 if configured.scheme == "https" else 8888)
     running_port = running.port or running_server.get("port")
     return _hosts_match(configured_host, running_host) and configured_port == running_port
+
+
+def _token_source_matches_server(server: str, running_server: dict[str, Any]) -> bool:
+    """Match a local registry entry without widening where its token may be sent."""
+    configured = urllib.parse.urlparse(server)
+    running = urllib.parse.urlparse(str(running_server.get("url", "")))
+    if configured.scheme not in {"http", "https"}:
+        return False
+    if _normalized_host(configured.hostname) != "loopback":
+        return False
+    configured_path = configured.path.rstrip("/") or "/"
+    running_path = running.path.rstrip("/") or "/"
+    return (
+        configured.scheme == running.scheme
+        and configured_path == running_path
+        and _server_matches_url(server, running_server)
+    )
+
+
+def _resolved_token(config: CLIConfig) -> str | None:
+    """Use an explicit token, otherwise discover one for a local Jupyter server."""
+    if config.token:
+        return config.token
+    for running_server in _running_jupyter_servers():
+        if not _token_source_matches_server(config.server, running_server):
+            continue
+        token = running_server.get("token")
+        if isinstance(token, str) and token:
+            return token
+    return None
 
 
 def _path_overlaps(left: Path, right: Path) -> bool:
@@ -2383,21 +2430,37 @@ def setup_serve_cmd(
 
     serve_host = host or default_host
     serve_port = port or default_port
-    token = cfg.token or ""
+    _require_loopback_host(serve_host)
     cmd = _serve_command(
         root=resolved_root,
         host=serve_host,
         port=serve_port,
-        token=token,
+        token=cfg.token or "",
         no_browser=not browser,
     )
-    url = f"http://{serve_host}:{serve_port}"
+    url = _server_url(serve_host, serve_port)
     click.echo(f"Starting Hypernote JupyterLab server at {url}")
     click.echo(f"Root: {resolved_root}")
     click.echo("Extensions: hypernote, jupyter_server_nbmodel, jupyter_server_ydoc")
     completed = subprocess.run(cmd, cwd=str(resolved_root), check=False)
     if completed.returncode != 0:
         raise SystemExit(completed.returncode)
+
+
+def _require_loopback_host(host: str) -> None:
+    normalized = host.strip().strip("[]").rstrip(".").lower()
+    if normalized == "localhost":
+        return
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError as exc:
+        raise click.ClickException(
+            "Hypernote setup serve is local-only; use localhost or 127.0.0.1"
+        ) from exc
+    if not address.is_loopback:
+        raise click.ClickException(
+            "Hypernote setup serve is local-only; use localhost or 127.0.0.1"
+        )
 
 
 @setup_group.command("doctor")

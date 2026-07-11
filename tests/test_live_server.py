@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import urllib.parse
+
+from click.testing import CliRunner
 
 import hypernote
 from hypernote import ChangeKind
+from hypernote.cli.main import cli
 from tests.conftest import LiveServer
 from tests.helpers import (
     await_job,
@@ -27,6 +31,19 @@ async def _create_live_notebook(jupyter_api, prefix: str) -> str:
         code_cell("cell-b", "name = input('Name? ')\nprint(f'hello {name}')"),
     )
     return path
+
+
+def test_cli_discovers_generated_local_server_token(live_server: LiveServer):
+    path = "cli-token-discovery.ipynb"
+
+    result = CliRunner().invoke(
+        cli,
+        ["--server", live_server.base_url, "create", path, "--empty", "--brief"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["path"] == path
+    assert (live_server.root_dir / path).exists()
 
 
 async def test_execute_persists_output(

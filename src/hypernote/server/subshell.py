@@ -59,8 +59,7 @@ _SUBSHELL_TIMEOUT_SECONDS = 5.0
 
 # Name-mangled attributes Hypernote reaches into on jupyter_server_nbmodel's
 # ExecutionStack. Used by `cleanup_after_restart` and verified at extension
-# startup so a name change in nbmodel surfaces as a startup warning rather
-# than as a silent cleanup no-op.
+# startup so a name change in nbmodel prevents an unsafe partial startup.
 NBMODEL_PRIVATE_ATTRS: tuple[str, ...] = (
     "_ExecutionStack__kernel_clients",
     "_ExecutionStack__workers",
@@ -71,22 +70,20 @@ NBMODEL_PRIVATE_ATTRS: tuple[str, ...] = (
 
 
 def validate_nbmodel_internals(execution_stack: Any) -> None:
-    """Log a warning if nbmodel's expected internal attributes are missing.
+    """Reject an nbmodel version missing Hypernote's required private seam.
 
     `cleanup_after_restart` reaches into name-mangled internals of
     `jupyter_server_nbmodel.execution_stack.ExecutionStack`. If nbmodel
     refactors any of those attributes, our cleanup silently no-ops and the
     "Lab Restart leaves the kernel ready" invariant breaks invisibly. Run
-    this once at extension startup so a missing attribute is surfaced as a
-    loud single warning rather than discovered later via a stuck restart.
+    this once at extension startup so a missing attribute prevents the server
+    from advertising a restart path that cannot satisfy its contract.
     """
     missing = [name for name in NBMODEL_PRIVATE_ATTRS if not hasattr(execution_stack, name)]
     if missing:
-        logger.warning(
-            "jupyter_server_nbmodel.ExecutionStack is missing expected attrs %s; "
-            "Hypernote restart cleanup will silently no-op for those. "
-            "An nbmodel update may have refactored its internals.",
-            missing,
+        raise RuntimeError(
+            "incompatible jupyter-server-nbmodel: ExecutionStack is missing "
+            f"required attributes {missing}; reinstall Hypernote's pinned dependencies"
         )
 
 

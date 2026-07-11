@@ -51,6 +51,14 @@ Omit `--no-browser` when you want setup to open JupyterLab immediately. If an
 agent starts a long-running server, redirect logs to `tmp/*.log` and surface only
 the URL or a real startup failure.
 
+`setup serve` is a local-only bootstrap command. It accepts loopback hosts such
+as `127.0.0.1`, `localhost`, and `::1`; it rejects LAN and public bind addresses.
+Jupyter generates an authentication token and the Hypernote CLI discovers it
+from the matching local server automatically; `--token` remains available for
+an explicitly configured server.
+Run Hypernote behind a separately designed authenticated service rather than
+using `setup serve` when remote access is required.
+
 Servers launched by `setup serve` configure Jupyter's real-time collaboration journal as
 temporary server-local state. Saved notebook contents and outputs still persist
 in the `.ipynb`; unsaved live collaboration changes are not recovered through a

@@ -25,6 +25,10 @@ uv run python -m pytest -q
 HYPERNOTE_INTEGRATION=1 uv run python -m pytest -q tests/test_browser_regression.py
 ```
 
+The release PR must also pass the repository's required `CI` checks: quality,
+Python 3.11-3.13 unit tests, live/browser integration, and installed-package
+smoke tests.
+
 ```bash
 # 1. branch
 VERSION=0.3.0  # ← set this

@@ -1,12 +1,17 @@
 [project]
 name = "hypernote"
-version = "0.5.0"
+version = "0.6.0"
 description = "Thin control plane for Jupyter notebook execution with jobs, attribution, and runtime lifecycle"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
+classifiers = [
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "jupyter-server>=2.0",
-    "jupyter-server-nbmodel>=0.1",
+    "jupyter-server-nbmodel==0.1.1a4",
     "jupyter-server-ydoc>=1.0",
     "jupyterlab>=4.0",
     "jupyter-collaboration>=3.0",

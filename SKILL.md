@@ -51,8 +51,11 @@ or JupyterLab collaboration behavior is failing.
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 ```
 
-`setup serve` is a foreground process. Agents that need to keep working should
-background it and redirect logs. The default address is `http://127.0.0.1:8888`.
+`setup serve` is a local-only foreground process: it accepts loopback hosts and
+refuses LAN or public bind addresses. Jupyter generates an authentication token;
+later Hypernote commands discover it from the matching local server. Agents that
+need to keep working should background it and redirect logs. The default address
+is `http://127.0.0.1:8888`.
 Omit `--no-browser` when the user wants JupyterLab opened as part of setup; use
 `--no-browser` only for quiet headless automation or when you will open a
 specific notebook URL yourself.

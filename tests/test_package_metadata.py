@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
+
+import hypernote
 
 
 def _dependency_names(dependencies: list[str]) -> set[str]:
@@ -25,3 +28,7 @@ def test_default_install_includes_jupyterlab_integration_stack() -> None:
     assert "jupyter-collaboration" in dependencies
     assert "jupyter-docprovider" in dependencies
     assert "lab" not in optional_dependencies
+
+
+def test_runtime_version_matches_installed_package_metadata() -> None:
+    assert hypernote.__version__ == version("hypernote")

@@ -27,7 +27,7 @@ on:
       - ".github/workflows/release.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   resolve-version:
@@ -39,9 +39,10 @@ jobs:
       create_draft: ${{ steps.resolve.outputs.create_draft }}
       should_release: ${{ steps.resolve.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve release version
         id: resolve
@@ -91,17 +92,20 @@ jobs:
     needs: resolve-version
     if: ${{ needs.resolve-version.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: true
+          python-version: "3.12"
 
       - name: Ensure release version is checked in
         env:
@@ -120,26 +124,9 @@ jobs:
             exit 0
           fi
 
-          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
-            echo "❌ pyproject.toml declares $CURRENT_VERSION, expected $VERSION"
-            exit 1
-          fi
-
-          sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" pyproject.toml
-
-          if ! grep -q "version = \"$VERSION\"" pyproject.toml; then
-            echo "❌ Failed to update version in pyproject.toml"
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          uv lock
-          git add pyproject.toml uv.lock
-          git commit -m "chore: bump version to v$VERSION"
-          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          git push origin "$CURRENT_BRANCH"
-          echo "✅ Version commit pushed"
+          echo "❌ pyproject.toml declares $CURRENT_VERSION, expected $VERSION"
+          echo "Prepare the version in a release PR before running this workflow."
+          exit 1
 
       - name: Build package
         run: |
@@ -154,10 +141,18 @@ jobs:
 
       - name: Verify package
         run: |
-          uv run --isolated --no-project --with dist/*.whl python -c "import hypernote; print('ok')"
+          uv run --isolated --no-project --with dist/*.whl hypernote --help
+          uv run --isolated --no-project --with dist/*.whl python - <<'PY'
+          import importlib.metadata as metadata
+          import hypernote
+
+          extensions = metadata.entry_points(group="jupyter_server.extensions", name="hypernote")
+          assert extensions, "Hypernote Jupyter server extension entry point is missing"
+          print(hypernote.__file__)
+          PY
           echo "✅ Package verified"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: dist-${{ needs.resolve-version.outputs.version }}
           path: dist/*
@@ -194,8 +189,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CREATE_DRAFT: ${{ needs.resolve-version.outputs.create_draft }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          TAG="v${{ needs.resolve-version.outputs.version }}"
+          TAG="v$VERSION"
           DRAFT_FLAG=""
           if [ "$CREATE_DRAFT" = "true" ]; then
             DRAFT_FLAG="--draft"
@@ -210,11 +206,15 @@ jobs:
           fi
 
       - name: Summary
+        env:
+          CREATE_DRAFT: ${{ needs.resolve-version.outputs.create_draft }}
+          PUBLISH_TO_PYPI: ${{ needs.resolve-version.outputs.publish_to_pypi }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           echo "## Release Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Version:** v${{ needs.resolve-version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **PyPI:** ${{ needs.resolve-version.outputs.publish_to_pypi }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Draft:** ${{ needs.resolve-version.outputs.create_draft }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Version:** v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **PyPI:** $PUBLISH_TO_PYPI" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Draft:** $CREATE_DRAFT" >> "$GITHUB_STEP_SUMMARY"
 
   publish-pypi:
     needs:
@@ -223,12 +223,14 @@ jobs:
     if: ${{ needs.resolve-version.outputs.publish_to_pypi == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: dist-${{ needs.resolve-version.outputs.version }}
           path: dist/
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          python-version: "3.12"
 
       - name: Publish to PyPI
         env:
