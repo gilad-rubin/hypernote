@@ -102,6 +102,8 @@ Default CLI contract:
   writes.
 - Runtime creation must honor the requested kernel first, otherwise notebook
   metadata `kernelspec.name`, otherwise `python3`.
+- The execution orchestrator owns every background job task until completion
+  and drains those tasks before runtime shutdown.
 - `setup serve` is local-only. Keep its bind address on loopback and do not
   disable Jupyter's XSRF protection.
 - Hypernote's restart integration depends on pinned nbmodel internals. Missing
@@ -192,6 +194,7 @@ Minimum checks for most changes:
 
 ```bash
 uv run ruff check src/hypernote tests
+uv run pyright
 uv run python -m pytest -q
 ```
 

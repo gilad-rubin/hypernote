@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -592,6 +593,7 @@ def test_json_output_ceiling_spills_large_payload_to_disposable_file(
     assert envelope["output_bytes"] > 5_000
     spilled = Path(envelope["output_file"])
     assert spilled.exists()
+    assert stat.S_IMODE(spilled.stat().st_mode) == stat.S_IRUSR | stat.S_IWUSR
     full_payload = json.loads(spilled.read_text())
     assert full_payload["inserted_cells"][0]["outputs"][0]["text"] == "x" * 5_000
 

@@ -77,6 +77,7 @@ async def test_move_cell_reorders_shared_cells_without_replacing_document(monkey
             return self.ycells[index].to_py()
 
         def create_ycell(self, cell: dict) -> Map:
+            assert isinstance(cell, dict)
             return Map(cell)
 
         async def aset(self, model: dict) -> None:  # noqa: ARG002

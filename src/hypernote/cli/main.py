@@ -126,7 +126,13 @@ def _echo_json(data: Any, *, pretty: bool = False) -> None:
         output_dir = Path.cwd() / "tmp"
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / f"hypernote-output-{uuid.uuid4().hex}.json"
-        output_path.write_text(rendered + "\n", encoding="utf-8")
+        descriptor = os.open(
+            output_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output_file:
+            output_file.write(rendered + "\n")
         rendered = _compact_json(
             {
                 "output_limited": True,
@@ -759,7 +765,7 @@ def _job_hint(command: str) -> str:
     return f"Run `{command}`"
 
 
-def _dedupe_hints(hints: Iterable[str]) -> list[str]:
+def _dedupe_hints(hints: Iterable[str | None]) -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
     for hint in hints:
@@ -1136,7 +1142,9 @@ def _watch_job(
         )
 
     deadline = None if timeout is None else time.monotonic() + timeout
-    seen_outputs = {cell_id: tuple() for cell_id in cell_ids}
+    seen_outputs: dict[str, tuple[dict[str, Any], ...]] = {
+        cell_id: tuple() for cell_id in cell_ids
+    }
     started_cells: set[str] = set()
 
     while True:

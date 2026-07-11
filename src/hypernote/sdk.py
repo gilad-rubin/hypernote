@@ -615,6 +615,7 @@ class Notebook(_SDKMixin):
     def __init__(self, path: str, _config: _Config):
         self.path = path
         self._config = _config
+        self._was_created = False
         self.cells = CellCollection(self)
         self.runtime = Runtime(self)
 
@@ -791,7 +792,7 @@ class Notebook(_SDKMixin):
         changed: list[CellStatus] = []
 
         for cell in cells:
-            cell_id = cell.get("id")
+            cell_id = str(cell["id"])
             current_entry = current_by_id[cell_id]
             baseline_entry = baseline_by_id.get(cell_id)
             change_kinds: list[ChangeKind] = []
@@ -1157,7 +1158,10 @@ def _new_notebook_model() -> dict[str, Any]:
 
 
 def _generated_cell_id() -> str:
-    return hashlib.sha1(f"{time.time_ns()}".encode()).hexdigest()[:12]
+    return hashlib.sha1(
+        f"{time.time_ns()}".encode(),
+        usedforsecurity=False,
+    ).hexdigest()[:12]
 
 
 def _control_plane(config: _Config) -> _ControlPlane:
@@ -1199,7 +1203,7 @@ def _snapshot_cells(cells: list[dict[str, Any]]) -> tuple[_SnapshotCell, ...]:
         order = hypernote_meta.get("position_key", f"{index:09d}")
         entries.append(
             _SnapshotCell(
-                id=cell["id"],
+                id=str(cell["id"]),
                 type=cell.get("cell_type", CellType.CODE.value),
                 order=order,
                 source_hash=str(cell.get("source_hash") or _hash_text(_cell_source(cell))),
@@ -1275,7 +1279,7 @@ def _safe_file_stem(value: str) -> str:
         return stem or "cell"
     # Sanitizing is lossy (e.g. "cell/1" and "cell:1" both -> "cell-1"), so append
     # a stable hash of the original id to keep distinct cells from colliding.
-    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(value.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
     base = stem.strip("-") or "cell"
     return f"{base}-{digest}"
 

@@ -46,6 +46,38 @@ def test_cli_discovers_generated_local_server_token(live_server: LiveServer):
     assert (live_server.root_dir / path).exists()
 
 
+async def test_sdk_move_preserves_nested_cell_state(jupyter_api, live_server: LiveServer):
+    path = "move-preserves-state.ipynb"
+    moving = code_cell("cell-a", "print('kept')")
+    moving["execution_count"] = 7
+    moving["metadata"] = {"custom": {"nested": ["value"]}}
+    moving["outputs"] = [
+        {"output_type": "stream", "name": "stdout", "text": ["kept\n"]}
+    ]
+    await create_notebook(jupyter_api, path, moving, code_cell("cell-b", "pass"))
+    baseline_response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    baseline_response.raise_for_status()
+    baseline = baseline_response.json()["content"]["cells"][0]
+    notebook = await asyncio.to_thread(
+        hypernote.connect,
+        path,
+        False,
+        server=live_server.base_url,
+        token=live_server.token,
+    )
+
+    await asyncio.to_thread(notebook.cells["cell-a"].move, after="cell-b")
+
+    response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    response.raise_for_status()
+    cells = response.json()["content"]["cells"]
+    assert [cell["id"] for cell in cells] == ["cell-b", "cell-a"]
+    assert cells[1]["source"] == baseline["source"]
+    assert cells[1]["execution_count"] == baseline["execution_count"]
+    assert cells[1]["outputs"] == baseline["outputs"]
+    assert cells[1]["metadata"]["custom"] == baseline["metadata"]["custom"]
+
+
 async def test_execute_persists_output(
     hypernote_api,
     jupyter_api,
