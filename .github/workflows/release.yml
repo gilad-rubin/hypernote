@@ -1,5 +1,13 @@
 name: Release
 
+# Source-read-only release: the workflow never edits version files, never
+# rewrites tags, and creates the GitHub release only after PyPI succeeds.
+# Version bumps land through a reviewed release-prep PR; merging one to
+# master (touching pyproject.toml/CHANGELOG.md) auto-dispatches a release.
+#
+# Recovery rule: published bytes, filenames, and tags are never replaced.
+# A bad release is yanked on PyPI and fixed forward with a new patch version.
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,7 +16,7 @@ on:
         required: true
         type: string
       publish_to_pypi:
-        description: "Publish to PyPI"
+        description: "Publish to PyPI (false = dry run: build, test, and retain artifacts only)"
         required: true
         default: true
         type: boolean
@@ -28,6 +36,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   resolve-version:
@@ -63,23 +75,24 @@ jobs:
           fi
 
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ ]]; then
-            echo "❌ Invalid version format: $VERSION"
-            echo "Expected semantic version (e.g., 0.3.0, 0.3.0-alpha.1)"
+            echo "::error::Invalid version format: $VERSION (expected e.g. 0.3.0, 0.3.0-alpha.1)"
             exit 1
           fi
 
           git fetch --tags --force
           TAG="v$VERSION"
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ]; then
-              echo "ℹ️ $TAG already exists; nothing to release."
-              echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-              echo "publish_to_pypi=false" >> "$GITHUB_OUTPUT"
-              echo "create_draft=false" >> "$GITHUB_OUTPUT"
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "ℹ️ $TAG already exists; continuing because this is a rerun/recovery attempt."
+            echo "ℹ️ $TAG already exists; nothing to release. Tags are never rewritten — bump to a new patch version instead."
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "publish_to_pypi=false" >> "$GITHUB_OUTPUT"
+            echo "create_draft=false" >> "$GITHUB_OUTPUT"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! grep -qE "^## $VERSION( |$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $VERSION' section. Releases without release notes are not published."
+            exit 1
           fi
 
           echo "✅ Version format is valid: $VERSION"
@@ -88,19 +101,14 @@ jobs:
           echo "create_draft=${INPUT_CREATE_DRAFT:-false}" >> "$GITHUB_OUTPUT"
           echo "should_release=true" >> "$GITHUB_OUTPUT"
 
-  release:
+  build:
     needs: resolve-version
     if: ${{ needs.resolve-version.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ needs.resolve-version.outputs.version }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
@@ -119,38 +127,61 @@ jobs:
           PY
           )"
 
-          if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-            echo "✅ pyproject.toml already declares $VERSION"
-            exit 0
+          if [ "$CURRENT_VERSION" != "$VERSION" ]; then
+            echo "::error::pyproject.toml declares $CURRENT_VERSION, expected $VERSION. Prepare the version in a release PR before running this workflow."
+            exit 1
           fi
-
-          echo "❌ pyproject.toml declares $CURRENT_VERSION, expected $VERSION"
-          echo "Prepare the version in a release PR before running this workflow."
-          exit 1
+          echo "✅ pyproject.toml declares $VERSION"
 
       - name: Build package
         run: |
-          rm -rf dist/ build/ *.egg-info/
+          rm -rf dist/ build/
           uv build
-          if [ ! -f dist/*.whl ] || [ ! -f dist/*.tar.gz ]; then
-            echo "❌ Build artifacts not found"
-            exit 1
-          fi
-          echo "✅ Package built"
           ls -la dist/
 
-      - name: Verify package
+      - name: Gate the artifacts
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          uv run --isolated --no-project --with dist/*.whl hypernote --help
-          uv run --isolated --no-project --with dist/*.whl python - <<'PY'
+          test -f "dist/hypernote-$VERSION-py3-none-any.whl" || { echo "::error::Wheel for $VERSION not found in dist/"; ls dist/; exit 1; }
+          test -f "dist/hypernote-$VERSION.tar.gz" || { echo "::error::Sdist for $VERSION not found in dist/"; ls dist/; exit 1; }
+
+          uvx twine check --strict dist/*
+
+          echo "Checking artifact manifests for files that must never ship..."
+          WHEEL_LIST=$(python3 -m zipfile -l "dist/hypernote-$VERSION-py3-none-any.whl")
+          SDIST_LIST=$(tar -tzf "dist/hypernote-$VERSION.tar.gz")
+          for pattern in '\.backup' '__pycache__' '\.pyc' '/tests/' '/dev/' '/docs/' '\.env' 'CLAUDE\.md' 'AGENTS\.md'; do
+            if echo "$WHEEL_LIST" | grep -qE "$pattern"; then
+              echo "::error::Wheel contains forbidden entry matching '$pattern'"; echo "$WHEEL_LIST"; exit 1
+            fi
+            if echo "$SDIST_LIST" | grep -qE "$pattern"; then
+              echo "::error::Sdist contains forbidden entry matching '$pattern'"; echo "$SDIST_LIST"; exit 1
+            fi
+          done
+
+          echo "Smoke testing wheel (isolated, asserting exact version + entry points)..."
+          uv run --isolated --no-project --with "dist/hypernote-$VERSION-py3-none-any.whl" hypernote --help
+          uv run --isolated --no-project --with "dist/hypernote-$VERSION-py3-none-any.whl" python - <<'PY'
           import importlib.metadata as metadata
+          import os
+
           import hypernote
 
+          expected = os.environ["VERSION"]
+          assert hypernote.__version__ == expected, f"wheel reports {hypernote.__version__}, expected {expected}"
           extensions = metadata.entry_points(group="jupyter_server.extensions", name="hypernote")
           assert extensions, "Hypernote Jupyter server extension entry point is missing"
-          print(hypernote.__file__)
+          print("wheel ok:", hypernote.__version__)
           PY
-          echo "✅ Package verified"
+
+          (cd dist && shasum -a 256 ./* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Run tests
+        run: |
+          uv run --extra dev playwright install --with-deps chromium
+          uv run --extra dev python -m pytest -q
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -158,82 +189,104 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Run tests
-        run: |
-          uv run --extra dev playwright install --with-deps chromium
-          uv run --extra dev python -m pytest -q
-
-      - name: Create and push tag
-        env:
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          TAG="v$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch --tags --force
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            TAG_TARGET="$(git rev-list -n 1 "$TAG")"
-            HEAD_SHA="$(git rev-parse HEAD)"
-            if [ "$TAG_TARGET" = "$HEAD_SHA" ]; then
-              echo "✅ $TAG already points at $HEAD_SHA; continuing."
-              exit 0
-            fi
-            echo "❌ $TAG points at $TAG_TARGET, not current HEAD $HEAD_SHA. Refusing to retag."
-            exit 1
-          fi
-          git tag -a "$TAG" -m "Release $TAG"
-          git push origin "$TAG"
-          echo "✅ Created and pushed tag $TAG"
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CREATE_DRAFT: ${{ needs.resolve-version.outputs.create_draft }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          TAG="v$VERSION"
-          DRAFT_FLAG=""
-          if [ "$CREATE_DRAFT" = "true" ]; then
-            DRAFT_FLAG="--draft"
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --generate-notes \
-              --verify-tag \
-              $DRAFT_FLAG
-          fi
-
-      - name: Summary
-        env:
-          CREATE_DRAFT: ${{ needs.resolve-version.outputs.create_draft }}
-          PUBLISH_TO_PYPI: ${{ needs.resolve-version.outputs.publish_to_pypi }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          echo "## Release Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Version:** v$VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **PyPI:** $PUBLISH_TO_PYPI" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Draft:** $CREATE_DRAFT" >> "$GITHUB_STEP_SUMMARY"
-
   publish-pypi:
     needs:
       - resolve-version
-      - release
+      - build
     if: ${{ needs.resolve-version.outputs.publish_to_pypi == 'true' }}
     runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: dist-${{ needs.resolve-version.outputs.version }}
           path: dist/
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          enable-cache: false
-          python-version: "3.12"
+      - name: Remove checksum manifest from upload set
+        run: rm -f dist/SHA256SUMS
 
+      # Trusted Publishing via OIDC; generates PEP 740 attestations by default.
       - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          packages-dir: dist/
+
+  github-release:
+    # Tag + public release happen only after PyPI accepted the same bytes.
+    # Dry runs (publish_to_pypi=false) therefore never create tags or releases.
+    needs:
+      - resolve-version
+      - build
+      - publish-pypi
+    if: ${{ !cancelled() && needs.publish-pypi.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: dist-${{ needs.resolve-version.outputs.version }}
+          path: dist
+
+      - name: Extract changelog section
         env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: uv publish
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          awk -v ver="$VERSION" '
+            BEGIN { insec = 0; found = 0 }
+            index($0, "## " ver) == 1 { insec = 1; found = 1; print; next }
+            /^## / && insec { exit }
+            insec { print }
+            END { exit !found }
+          ' CHANGELOG.md > release_notes.md
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Installation"
+            echo ""
+            echo '```bash'
+            echo "pip install hypernote==$VERSION"
+            echo '```'
+            echo ""
+            echo "SHA-256 checksums of the published files are attached as SHA256SUMS."
+          } >> release_notes.md
+
+      - name: Create tag and GitHub release with artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          CREATE_DRAFT: ${{ needs.resolve-version.outputs.create_draft }}
+        run: |
+          TAG="v$VERSION"
+          DRAFT_FLAG=""
+          if [ "$CREATE_DRAFT" = "true" ]; then DRAFT_FLAG="--draft"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "ℹ️ Release $TAG exists (rerun recovery); syncing assets."
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "hypernote v$VERSION" \
+              --notes-file release_notes.md \
+              $DRAFT_FLAG \
+              dist/*
+          fi
+
+      - name: Summary
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          {
+            echo "## Release v$VERSION"
+            echo ""
+            echo "- Source SHA: \`$GITHUB_SHA\`"
+            echo "- PyPI: published with Trusted Publishing + PEP 740 attestations"
+            echo "- GitHub release: created after PyPI, with wheel, sdist, and SHA256SUMS attached"
+          } >> "$GITHUB_STEP_SUMMARY"
