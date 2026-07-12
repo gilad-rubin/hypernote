@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Releases publish to PyPI via Trusted Publishing (OIDC) with PEP 740
+  attestations; the stored `PYPI_API_TOKEN` secret is no longer used and can
+  be deleted. The publish job runs in the `pypi` environment, so a required
+  reviewer there becomes a human approval gate for every release.
+- The git tag and GitHub release are now created only after PyPI accepts the
+  artifacts (previously they were public before the upload ran), and release
+  notes come from this changelog instead of auto-generated commit lists. A
+  release without a matching changelog section fails before anything is
+  published.
+- Artifacts are gated before publishing: `twine check --strict`, a manifest
+  allowlist, and an isolated wheel install that asserts the exact version and
+  the Jupyter server extension entry point.
+- The sdist now ships only `src/`, `README.md`, and `CHANGELOG.md`; it
+  previously included the entire repository (dev notes, docs, CI config,
+  agent instruction files).
+
 ### Fixed
 
 - The PyPI publish-only job disables setup-uv caching, preventing successful
