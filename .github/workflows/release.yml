@@ -74,8 +74,10 @@ jobs:
           )"
           fi
 
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ ]]; then
-            echo "::error::Invalid version format: $VERSION (expected e.g. 0.3.0, 0.3.0-alpha.1)"
+          # Stable versions only: PEP 440 normalizes prerelease names (0.7.0-alpha.1
+          # -> 0.7.0a1) so raw prerelease input would break filename-based gating.
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version: $VERSION. This workflow releases stable X.Y.Z versions only."
             exit 1
           fi
 
@@ -210,10 +212,14 @@ jobs:
         run: rm -f dist/SHA256SUMS
 
       # Trusted Publishing via OIDC; generates PEP 740 attestations by default.
+      # skip-existing lets a rerun recover when PyPI accepted the files but a
+      # later job failed; the github-release job re-verifies the published
+      # hashes, so a silent skip can never tag bytes PyPI does not have.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
         with:
           packages-dir: dist/
+          skip-existing: true
 
   github-release:
     # Tag + public release happen only after PyPI accepted the same bytes.
@@ -234,13 +240,50 @@ jobs:
           name: dist-${{ needs.resolve-version.outputs.version }}
           path: dist
 
+      - name: Verify PyPI serves exactly the bytes we built
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import time
+          import urllib.request
+
+          version = os.environ["VERSION"]
+          local = {}
+          with open("dist/SHA256SUMS") as fh:
+              for line in fh:
+                  digest, name = line.split()
+                  name = name.lstrip("./")
+                  if name != "SHA256SUMS":
+                      local[name] = digest
+
+          data = None
+          for _ in range(12):
+              try:
+                  with urllib.request.urlopen(f"https://pypi.org/pypi/hypernote/{version}/json") as resp:
+                      data = json.load(resp)
+                  break
+              except Exception:
+                  time.sleep(10)
+          assert data is not None, f"PyPI never served metadata for {version}"
+
+          remote = {u["filename"]: u["digests"]["sha256"] for u in data["urls"]}
+          for name, digest in local.items():
+              assert name in remote, f"{name} missing from PyPI"
+              assert remote[name] == digest, f"{name}: PyPI has {remote[name]}, we built {digest}"
+          print(f"PyPI serves the exact bytes we built: {sorted(local)}")
+          PY
+
       - name: Extract changelog section
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           awk -v ver="$VERSION" '
             BEGIN { insec = 0; found = 0 }
-            index($0, "## " ver) == 1 { insec = 1; found = 1; print; next }
+            $0 == "## " ver || index($0, "## " ver " ") == 1 { insec = 1; found = 1; print; next }
             /^## / && insec { exit }
             insec { print }
             END { exit !found }
