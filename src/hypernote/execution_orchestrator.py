@@ -33,11 +33,11 @@ from hypernote.runtime_manager import (
 from hypernote.server.subshell import (
     cleanup_after_restart,
     clear_ended_input_request,
+    connect_client,
     ensure_subshell,
     install_subshell_routing,
     interrupt_subshell,
     register_restart_hook,
-    wait_for_kernel,
 )
 
 logger = logging.getLogger(__name__)
@@ -690,9 +690,8 @@ class ExecutionOrchestrator:
         # Running channels already reached the kernel. nbmodel's worker may be reading
         # a Lab cell's replies from them, and would miss any that were read here.
         if not client.channels_running:
-            client.start_channels()
             try:
-                await wait_for_kernel(client, KERNEL_READY_TIMEOUT_SECONDS)
+                await connect_client(client, KERNEL_READY_TIMEOUT_SECONDS)
             except RuntimeError:
                 cleanup_after_restart(self._stack, kernel_id)
                 raise

@@ -797,6 +797,41 @@ async def test_run_does_not_wait_for_a_persons_long_cell(
         await asyncio.wait_for(persons_cell, timeout=5)
 
 
+async def test_first_runs_that_ask_for_input_all_get_to_ask(hypernote_api, jupyter_api):
+    async def first_run(number: int) -> None:
+        _, notebook = await _notebook_with(
+            jupyter_api, f"hypernote-first-input-{number}", ask="input('Name? ')"
+        )
+        job = await _execute(hypernote_api, notebook, "ask")
+        await await_job(hypernote_api, job, statuses={"awaiting_input"})
+        (await hypernote_api.post(f"{notebook}/runtime/stop", json={})).raise_for_status()
+
+    await asyncio.gather(*(first_run(number) for number in range(8)))
+
+
+async def test_an_answer_reaches_a_run_that_started_during_a_persons_cell(
+    hypernote_api, jupyter_api
+):
+    _, notebook = await _notebook_with(
+        jupyter_api, "hypernote-busy-input", ask="print('hello', input('Name? '))"
+    )
+    (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
+    kernel_id = await _kernel_id(hypernote_api, notebook)
+
+    async with _persons_client(kernel_id) as person:
+        persons_cell = person.execute("import time; time.sleep(3)")
+        job = await _execute(hypernote_api, notebook, "ask")
+        await await_job(hypernote_api, job, statuses={"awaiting_input"})
+        while (await person.get_shell_msg(timeout=20))["parent_header"]["msg_id"] != persons_cell:
+            pass
+        await asyncio.sleep(0.5)
+
+        answer = await hypernote_api.post(f"/jobs/{job}/stdin", json={"value": "maya"})
+        answer.raise_for_status()
+
+        assert await _final_status(hypernote_api, job, timeout=10) == "succeeded"
+
+
 @pytest.mark.parametrize("hypernote_ran_before", [False, True])
 async def test_queued_run_leaves_a_lab_cells_replies_alone(
     hypernote_api, jupyter_api, hypernote_ran_before
@@ -810,7 +845,10 @@ async def test_queued_run_leaves_a_lab_cells_replies_alone(
     kernel_id = await _kernel_id(hypernote_api, notebook)
     response = await jupyter_api.post(
         f"/api/kernels/{kernel_id}/execute",
-        json={"code": "import time\nfor n in range(40): print(n, flush=True); time.sleep(0.1)"},
+        json={
+            "code": "import time\ntime.sleep(0.5)\n"
+            "for n in range(40): print(n, flush=True); time.sleep(0.1)"
+        },
     )
     response.raise_for_status()
     request = response.headers["Location"]

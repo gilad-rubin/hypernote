@@ -14,8 +14,9 @@ free to answer `kernel_info_request`, `comm_info_request`, etc. immediately.
 This module provides these operations against a `jupyter_client`
 `AsyncKernelClient`:
 
-* `wait_for_kernel(client, timeout)` — waits until a new client can reach the
-  kernel, without waiting for the code another client runs on the main shell.
+* `connect_client(client, timeout)` — opens a new client's channels once the
+  kernel answers, without waiting for the code another client runs on the main
+  shell.
 * `ensure_subshell(client)` — sends `create_subshell_request` on the kernel's
   control channel and caches the returned `subshell_id` on the client. The
   control channel is unblocked by an in-flight `execute_request`, so this
@@ -101,30 +102,66 @@ def validate_nbmodel_internals(execution_stack: Any) -> None:
         )
 
 
-async def wait_for_kernel(client: Any, timeout: float) -> None:
-    """Wait until the kernel answers a new client and its output arrives there.
+async def connect_client(client: Any, timeout: float) -> None:
+    """Open a new client's channels once the kernel answers, and wait for its output.
+
+    A channel opened before the kernel listens connects late, and the kernel drops
+    what it sends there until then, such as the question of an ``input()``.
 
     jupyter_client's ``wait_for_ready`` asks only the main shell, which answers
     between cells. The control channel answers while a cell runs; a kernel that
-    ignores the request there still answers on the main shell.
+    ignores the request there still answers on the main shell. Both are asked on
+    their own connection, because nbmodel does not send an answer to ``input()``
+    while the client has an unread reply.
     """
+    connection = _open_connection(client)
+    channels = (connection.control_channel, connection.shell_channel)
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        client.kernel_info()
-        client.control_channel.send(client.session.msg("kernel_info_request", {}))
-        for channel in (client.control_channel, client.shell_channel):
-            try:
-                reply = await channel.get_msg(timeout=0.5)
-                if reply["msg_type"] != "kernel_info_reply":
+    opened = False
+    try:
+        while time.monotonic() < deadline:
+            for channel in channels:
+                channel.send(connection.session.msg("kernel_info_request", {}))
+            reply = await _first_reply(channels)
+            if reply is None:
+                if not await client.is_alive():
+                    raise RuntimeError("The kernel died before it was ready.")
+            elif opened:
+                try:
+                    await client.iopub_channel.get_msg(timeout=0.1)
+                    return
+                except queue.Empty:
                     continue
-                client._handle_kernel_info_reply(reply)  # noqa: SLF001 - sets the protocol version
-                await client.iopub_channel.get_msg(timeout=0.2)
+            elif client.channels_running:
                 return
-            except queue.Empty:
-                continue
-        if not await client.is_alive():
-            raise RuntimeError("The kernel died before it was ready.")
-    raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.")
+            else:
+                client._handle_kernel_info_reply(reply)  # noqa: SLF001 - sets the protocol version
+                client.start_channels()
+                opened = True
+        raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.")
+    finally:
+        for channel in channels:
+            channel.stop()
+
+
+async def _first_reply(channels: tuple[Any, ...]) -> dict[str, Any] | None:
+    for channel in channels:
+        try:
+            return await channel.get_msg(timeout=0.5)
+        except queue.Empty:
+            continue
+    return None
+
+
+def _open_connection(client: Any) -> Any:
+    """Connect to the client's kernel a second time.
+
+    It needs a session id of its own, because the kernel sends an id's replies to
+    one socket.
+    """
+    info = client.get_connection_info(session=True)
+    info["session"].session = uuid.uuid4().hex
+    return type(client)(context=client.context, **info)
 
 
 async def ensure_subshell(client: Any) -> str | None:
@@ -356,12 +393,9 @@ async def interrupt_subshell(client: Any, subshell_id: str) -> None:
 async def _run_in_subshell(client: Any, subshell_id: str | None, code: str) -> None:
     """Run Hypernote's own code in the kernel and wait for it to end.
 
-    It has its own connection, because nbmodel reads every reply on ``client``,
-    and its own session id, because the kernel sends an id's replies to one socket.
+    It has its own connection, because nbmodel reads every reply on ``client``.
     """
-    info = client.get_connection_info(session=True)
-    info["session"].session = uuid.uuid4().hex
-    connection = type(client)(context=client.context, **info)
+    connection = _open_connection(client)
     header = connection.session.msg_header("execute_request")
     if subshell_id is not None:
         header["subshell_id"] = subshell_id

@@ -104,10 +104,11 @@ finish its init handshake and render cells while a Hypernote-driven cell
 is still executing.
 
 The same holds the other way: a run does not wait for code that a direct client
-runs on the main shell. `wait_for_kernel` asks for `kernel_info` on the control
-channel too, and only while nbmodel's client is new. Once its channels run,
-nbmodel's worker may be reading a Lab cell's replies from them, so nothing else
-reads them.
+runs on the main shell. `connect_client` asks for `kernel_info` on the control
+channel too, on a connection of its own, and opens the channels of nbmodel's new
+client only once the kernel answers: the kernel drops an `input()` question sent
+to a channel that is still connecting. Once the channels run, nbmodel's worker may
+be reading a Lab cell's replies from them, so nothing else reads them.
 
 ### 2. Subshell-aware interrupt (so the Stop button works)
 
