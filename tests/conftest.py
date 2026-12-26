@@ -109,6 +109,16 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
             process.wait(timeout=15)
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item):
+    report = yield
+    server = getattr(item, "funcargs", {}).get("live_server")
+    if report.failed and server is not None:
+        log = (server.root_dir / "jupyter.log").read_text(errors="ignore")
+        report.sections.append(("Jupyter server log", log[-6000:]))
+    return report
+
+
 @pytest.fixture
 async def jupyter_api(live_server: LiveServer):
     async with httpx.AsyncClient(
