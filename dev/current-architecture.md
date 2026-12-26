@@ -102,18 +102,24 @@ It always does both halves, so it never has to guess who is running:
 1. The normal kernel interrupt stops the main shell, where a Lab console, VS
    Code or any other direct client runs its code. ipykernel ignores SIGINT
    while the main shell is idle.
-2. If Hypernote has a subshell on that kernel, a small Python snippet stops the
-   cell running there, whether Hypernote started it or a person ran a notebook
-   cell from Lab, which nbmodel sends through the same client. It raises
-   `KeyboardInterrupt` through `PyThreadState_SetAsyncExc` only while user code
-   is on the thread's stack, and cancels the task of a cell that is suspended in
-   a top-level `await`.
-   On an idle subshell it does nothing: an exception raised there would end the
-   subshell's event loop, and every later Hypernote run would hang.
+2. If Hypernote has a subshell on that kernel, the code in
+   `_INTERRUPT_SUPPORT` stops the cell running there, whether Hypernote started
+   it or a person ran a notebook cell from Lab, which nbmodel sends through the
+   same client. It raises `KeyboardInterrupt` through
+   `PyThreadState_SetAsyncExc` while the cell's code runs, and cancels the task
+   of a cell that is suspended in a top-level `await`.
 
-The snippet travels on a second subshell that Hypernote keeps for interrupts.
-On the main shell it would wait behind the code running there, or be dropped
-when that code's error aborts the main shell's queue.
+IPython only handles a `KeyboardInterrupt` that is raised inside `run_code`.
+One that lands later, while the cell is ending or the subshell is idle, ends the
+subshell's event loop, and every later Hypernote run hangs. So
+`_INTERRUPT_SUPPORT` wraps `run_code` on subshell threads: a cell does not leave
+it while an interrupt is on its way, and one that has not landed by then is
+dropped.
+
+The interrupt travels on a second subshell that Hypernote keeps for this. On the
+main shell it would wait behind the code running there, or be dropped when that
+code's error aborts the main shell's queue. Hypernote waits for it to finish
+before it answers the Stop, so a Stop never reaches a cell that is sent after it.
 
 A cell inside a long C call without a Python yield point (a request with no
 timeout, one long `time.sleep`) stops only when that call returns.

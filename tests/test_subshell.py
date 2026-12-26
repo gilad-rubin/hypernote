@@ -210,7 +210,7 @@ async def test_interrupt_subshell_terminates_busy_cell(kernel_client):
     await _wait_for_iopub_busy(kernel_client, exec_msg_id, timeout=5.0)
 
     interrupt_start = time.monotonic()
-    interrupt_subshell(kernel_client, subshell_id)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     exec_reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
     interrupt_elapsed = time.monotonic() - interrupt_start
@@ -242,8 +242,7 @@ async def test_interrupt_leaves_an_idle_subshell_usable(kernel_client):
     install_subshell_routing(kernel_client)
     assert (await _run_in_subshell(kernel_client, "value = 1"))["content"]["status"] == "ok"
 
-    snippet_id = interrupt_subshell(kernel_client, subshell_id)
-    await _read_until_parent(kernel_client.shell_channel, snippet_id, timeout=5.0)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     reply = await _run_in_subshell(kernel_client, "assert value == 1")
     assert reply["content"]["status"] == "ok"
@@ -269,10 +268,9 @@ async def test_interrupt_that_lands_as_the_cell_ends_leaves_the_subshell_usable(
     )
     await _wait_for_stream(kernel_client, exec_msg_id)
 
-    snippet_id = interrupt_subshell(kernel_client, subshell_id)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
-    await _read_until_parent(kernel_client.shell_channel, snippet_id, timeout=5.0)
     following = await _run_in_subshell(kernel_client, "pass")
     assert following["content"]["status"] == "ok"
 
@@ -286,7 +284,7 @@ async def test_interrupt_stops_a_cell_that_is_awaiting(kernel_client):
     )
     await _wait_for_stream(kernel_client, exec_msg_id)
 
-    interrupt_subshell(kernel_client, subshell_id)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
     assert reply["content"]["status"] == "error"
@@ -304,7 +302,7 @@ async def test_interrupt_reaches_the_subshell_while_the_main_shell_is_busy(kerne
     exec_msg_id = kernel_client.execute(busy_loop, allow_stdin=False)
     await _wait_for_stream(kernel_client, exec_msg_id)
 
-    interrupt_subshell(kernel_client, subshell_id)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=3.0)
     assert reply["content"]["ename"] == "KeyboardInterrupt"

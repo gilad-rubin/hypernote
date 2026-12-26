@@ -18,9 +18,11 @@ This module provides these operations against a `jupyter_client`
   control channel and caches the returned `subshell_id` on the client. The
   control channel is unblocked by an in-flight `execute_request`, so this
   works even mid-run. It also creates a second subshell that only carries
-  interrupts, so a busy main shell cannot delay them.
+  interrupts, so a busy main shell cannot delay them, and installs
+  `_INTERRUPT_SUPPORT` in the kernel.
 * `interrupt_subshell(client, subshell_id)` — stops the cell running in the
-  subshell, and does nothing when the subshell is idle.
+  subshell, and does nothing when the subshell is idle. It returns once that is
+  done, so it never reaches a cell sent after it.
 * `install_subshell_routing(client)` — replaces `client.execute` with a
   variant that injects `header["subshell_id"]` into outgoing
   `execute_request` messages. nbmodel's `_async_execute_interactive` calls
@@ -50,7 +52,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import time
+import uuid
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -61,6 +65,7 @@ _ROUTING_ATTR = "_hypernote_routing_installed"
 _RESTART_HOOK_ATTR = "_hypernote_restart_hook_installed"
 _ORIGINAL_EXECUTE_ATTR = "_hypernote_original_execute"
 _SUBSHELL_TIMEOUT_SECONDS = 5.0
+_INTERRUPT_WAIT_SECONDS = 2.0
 
 # Name-mangled attributes Hypernote reaches into on jupyter_server_nbmodel's
 # ExecutionStack. Used by `cleanup_after_restart` and verified at extension
@@ -104,8 +109,10 @@ async def ensure_subshell(client: Any) -> str | None:
 
     subshell_id = await _create_subshell(client)
     if subshell_id is not None:
+        interrupt_subshell_id = await _create_subshell(client)
+        await _run_in_subshell(client, interrupt_subshell_id, _INTERRUPT_SUPPORT)
+        client._hypernote_interrupt_subshell_id = interrupt_subshell_id  # noqa: SLF001
         client._hypernote_subshell_id = subshell_id  # noqa: SLF001 - intentional patch attr
-        client._hypernote_interrupt_subshell_id = await _create_subshell(client)  # noqa: SLF001
     return subshell_id
 
 
@@ -220,67 +227,133 @@ def has_subshell(client: Any) -> bool:
     return getattr(client, _SUBSHELL_ID_ATTR, None) is not None
 
 
-_INTERRUPT_SNIPPET = """\
-def _hypernote_interrupt(thread_name):
-    import asyncio, ctypes, inspect, sys, threading, time
+_INTERRUPT_SUPPORT = """\
+def _hypernote_install():
+    import asyncio, ctypes, sys, threading, time, types
     from IPython import get_ipython
 
     shell = get_ipython()
-    user_code = shell.run_code.__code__
-    cell_code = shell.run_cell_async.__code__
-    dispatch_code = shell.kernel.dispatch_shell.__code__
-    thread = next((t for t in threading.enumerate() if t.name == thread_name), None)
-    while thread is not None:
-        stack = set()
-        frame = sys._current_frames().get(thread.ident)
+    if hasattr(shell, "_hypernote_interrupt"):
+        return
+    run_code = shell.run_code
+    around_user_code = {shell.kernel.dispatch_shell.__code__, shell.run_cell_async.__code__}
+    running = set()
+    suspended = {}
+    raising = []
+
+    def set_exception(ident, exception):
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(ident), exception and ctypes.py_object(exception)
+        )
+
+    @types.coroutine
+    def run_steps(ident, cell):
+        step, value = cell.send, None
+        while True:
+            try:
+                running.add(ident)
+                awaited = step(value)
+            except StopIteration as done:
+                return done.value
+            finally:
+                running.discard(ident)
+                while raising:
+                    time.sleep(0.001)
+                set_exception(ident, None)
+            suspended[ident] = asyncio.current_task()
+            try:
+                step, value = cell.send, (yield awaited)
+            except BaseException as error:
+                step, value = cell.throw, error
+            finally:
+                del suspended[ident]
+
+    def run_interruptible_code(code_obj, result=None, *, async_=False):
+        cell = run_code(code_obj, result, async_=async_)
+        ident = threading.get_ident()
+        if threading.current_thread() is threading.main_thread() or ident in running:
+            return cell
+        return run_steps(ident, cell)
+
+    def is_between_cells(ident):
+        frame = sys._current_frames().get(ident)
         while frame is not None:
-            stack.add(frame.f_code)
+            if frame.f_code in around_user_code:
+                return False
             frame = frame.f_back
-        if user_code in stack:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt)
-            )
-            return
-        loop = thread.io_loop.asyncio_loop
-        cells = [
-            task
-            for task in asyncio.all_tasks(loop)
-            if getattr(task.get_coro(), "cr_code", None) is cell_code
-        ]
-        if any(inspect.getcoroutinestate(t.get_coro()) == inspect.CORO_SUSPENDED for t in cells):
-            for task in cells:
-                loop.call_soon_threadsafe(task.cancel)
-            return
-        if not cells and dispatch_code not in stack:
-            return
-        time.sleep(0.01)
+        return True
+
+    def interrupt(thread_name, timeout):
+        thread = next((t for t in threading.enumerate() if t.name == thread_name), None)
+        deadline = time.monotonic() + timeout
+        while thread is not None and time.monotonic() < deadline:
+            raising.append(thread.ident)
+            try:
+                if thread.ident in running:
+                    set_exception(thread.ident, KeyboardInterrupt)
+                    return
+            finally:
+                raising.clear()
+            task = suspended.get(thread.ident)
+            if task is not None:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+                return
+            if is_between_cells(thread.ident):
+                return
+            time.sleep(0.01)
+
+    shell.run_code = run_interruptible_code
+    shell._hypernote_interrupt = interrupt
+
+_hypernote_install()
+del _hypernote_install
 """
 
 
-def interrupt_subshell(client: Any, subshell_id: str) -> str:
+async def interrupt_subshell(client: Any, subshell_id: str) -> None:
     """Stop the cell running in ``subshell_id``; do nothing when it is idle.
 
-    Returns the ``msg_id`` of the kernel-side snippet that raises the interrupt.
+    Returns once the kernel has done so.
     """
+    await _run_in_subshell(
+        client,
+        getattr(client, _INTERRUPT_SUBSHELL_ID_ATTR, None),
+        f"get_ipython()._hypernote_interrupt("
+        f"{f'subshell-{subshell_id}'!r}, {_INTERRUPT_WAIT_SECONDS})",
+    )
+
+
+async def _run_in_subshell(client: Any, subshell_id: str | None, code: str) -> None:
+    """Run Hypernote's own code in the kernel and wait for it to end.
+
+    It has its own connection, because nbmodel reads every reply on ``client``,
+    and its own session id, because the kernel sends an id's replies to one socket.
+    """
+    info = client.get_connection_info(session=True)
+    info["session"].session = uuid.uuid4().hex
+    connection = type(client)(context=client.context, **info)
+    header = connection.session.msg_header("execute_request")
+    if subshell_id is not None:
+        header["subshell_id"] = subshell_id
     content = {
-        "code": (
-            f"{_INTERRUPT_SNIPPET}\n"
-            f"_hypernote_interrupt({f'subshell-{subshell_id}'!r})\n"
-            "del _hypernote_interrupt\n"
-        ),
+        "code": code,
         "silent": True,
         "store_history": False,
         "user_expressions": {},
         "allow_stdin": False,
-        "stop_on_error": True,
+        "stop_on_error": False,
     }
-    header = client.session.msg_header("execute_request")
-    interrupt_subshell_id = getattr(client, _INTERRUPT_SUBSHELL_ID_ATTR, None)
-    if interrupt_subshell_id is not None:
-        header["subshell_id"] = interrupt_subshell_id
-    msg = client.session.msg("execute_request", content, header=header)
-    client.shell_channel.send(msg)
-    return msg["header"]["msg_id"]
+    channel = connection.shell_channel
+    try:
+        channel.send(connection.session.msg("execute_request", content, header=header))
+        reply = await channel.get_msg(timeout=_SUBSHELL_TIMEOUT_SECONDS)
+    except queue.Empty:
+        logger.warning("kernel did not answer Hypernote within %ss", _SUBSHELL_TIMEOUT_SECONDS)
+        return
+    finally:
+        channel.stop()
+    if reply["content"].get("status") != "ok":
+        logger.warning("kernel could not run Hypernote's own code: %s", reply["content"])
 
 
 def register_restart_hook(

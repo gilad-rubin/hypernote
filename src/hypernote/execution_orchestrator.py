@@ -605,7 +605,7 @@ class ExecutionOrchestrator:
         client = get_client(kernel_id)
         subshell_id = getattr(client, "_hypernote_subshell_id", None)
         if subshell_id is not None:
-            interrupt_subshell(client, subshell_id)
+            await interrupt_subshell(client, subshell_id)
 
     async def get_runtime_status(self, notebook_id: str) -> dict[str, Any]:
         return await self._runtime_mgr.get_runtime_status(notebook_id)
