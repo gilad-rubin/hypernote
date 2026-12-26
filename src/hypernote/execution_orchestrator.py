@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -20,8 +21,14 @@ from pycrdt import Map
 
 from hypernote.actor_ledger import ActorType, Job, JobAction, JobStatus, Ledger
 from hypernote.observation import hash_json, hash_text, summarize_output
-from hypernote.runtime_manager import NotebookRoom, RuntimeManager, RuntimeState
+from hypernote.runtime_manager import (
+    KernelDiedError,
+    NotebookRoom,
+    RuntimeManager,
+    RuntimeState,
+)
 from hypernote.server.subshell import (
+    cleanup_after_restart,
     ensure_subshell,
     install_subshell_routing,
     interrupt_subshell,
@@ -29,6 +36,20 @@ from hypernote.server.subshell import (
 )
 
 logger = logging.getLogger(__name__)
+
+KERNEL_READY_TIMEOUT_SECONDS = 30.0
+KERNEL_CHECK_SECONDS = 1.0
+DEAD_KERNEL_GRACE_SECONDS = 10.0
+
+
+class DuplicateCellIdError(ValueError):
+    """Raised when a new cell asks for an id the notebook already uses."""
+
+    def __init__(self, cell_id: str) -> None:
+        super().__init__(
+            f"Cell id '{cell_id}' already exists. "
+            "Replace that cell's source, or insert with a new id."
+        )
 
 
 class SharedNotebookAccessor:
@@ -57,6 +78,13 @@ class SharedNotebookAccessor:
         return model
 
     async def create_notebook(self, notebook_id: str, model: dict[str, Any]) -> dict[str, Any]:
+        cell_ids: set[str] = set()
+        for cell in model.get("content", {}).get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in cell_ids:
+                raise DuplicateCellIdError(cell_id)
+            if cell_id is not None:
+                cell_ids.add(cell_id)
         dir_path = str(PurePosixPath(notebook_id).parent)
         created = await ensure_async(
             self._contents_manager.new_untitled(
@@ -166,11 +194,9 @@ class SharedNotebookAccessor:
         _validate_position(before=before, after=after)
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = _resolve_insert_index(
-            [notebook.get_cell(i) for i in range(len(notebook.ycells))],
-            before=before,
-            after=after,
-        )
+        if any(ycell["id"] == cell["id"] for ycell in notebook.ycells):
+            raise DuplicateCellIdError(cell["id"])
+        index = _resolve_insert_index(notebook.ycells, before=before, after=after)
         ycell = notebook.create_ycell(cell)
         if index >= len(notebook.ycells):
             notebook.ycells.append(ycell)
@@ -216,13 +242,16 @@ class SharedNotebookAccessor:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
         index = _find_ycell_index(notebook.ycells, cell_id)
-        cell = notebook.get_cell(index)
-        notebook.ycells.pop(index)
-        remaining = [notebook.get_cell(i) for i in range(len(notebook.ycells))]
-        target = _resolve_insert_index(remaining, before=before, after=after)
-        notebook.ycells.insert(target, notebook.create_ycell(cell))
-        _assign_position_keys_ycells(notebook.ycells)
-        await self._save_room(room)
+        target = _resolve_insert_index(notebook.ycells, before=before, after=after)
+        if target > index:
+            target -= 1
+        if target != index:
+            moved = notebook.create_ycell(notebook.ycells[index].to_py())
+            with notebook.ycells.doc.transaction():
+                notebook.ycells.pop(index)
+                notebook.ycells.insert(target, moved)
+                _assign_position_keys_ycells(notebook.ycells)
+            await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
 
     async def clear_outputs(self, notebook_id: str, cell_id: str) -> dict[str, Any]:
@@ -236,6 +265,23 @@ class SharedNotebookAccessor:
         _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
+
+    async def record_kernel_death(self, notebook_id: str, cell_id: str, reason: str) -> None:
+        """End the cell in the document, where the dead kernel cannot."""
+        ycell = await self.get_ycell(notebook_id, cell_id)
+        if ycell is None:
+            return
+        with ycell.doc.transaction():
+            ycell["outputs"].append(
+                {
+                    "output_type": "error",
+                    "ename": "KernelDied",
+                    "evalue": reason,
+                    "traceback": [f"KernelDied: {reason}"],
+                }
+            )
+            ycell["execution_state"] = "idle"
+        await self.flush_document(notebook_id)
 
     async def flush_document(self, notebook_id: str) -> None:
         room = await self.get_document_room(notebook_id)
@@ -388,12 +434,19 @@ class ExecutionOrchestrator:
                     )
                     await self._ledger.append_request_uid(job.job_id, request_uid)
 
-                    result = await self._poll_request(
-                        room.room_id,
-                        kernel_id,
-                        request_uid,
-                        job.job_id,
-                    )
+                    try:
+                        result = await self._poll_request(
+                            room.room_id,
+                            kernel_id,
+                            request_uid,
+                            job.job_id,
+                        )
+                    except KernelDiedError as exc:
+                        cleanup_after_restart(self._stack, kernel_id)
+                        await self._notebook.record_kernel_death(
+                            job.notebook_id, cell_id, str(exc)
+                        )
+                        raise
                     await self._notebook.flush_document(job.notebook_id)
 
                     await self._ledger.update_cell_attribution(
@@ -425,25 +478,40 @@ class ExecutionOrchestrator:
         request_uid: str,
         job_id: str,
     ) -> dict[str, Any]:
+        last_check = last_alive = time.monotonic()
         while True:
-            result = self._stack.get(kernel_id, request_uid)
-            if result is None:
+            try:
+                result = self._stack.get(kernel_id, request_uid)
+            except ValueError as exc:
+                raise KernelDiedError(
+                    "The kernel died or was restarted before this cell finished."
+                ) from exc
+            input_request = None if result is None else result.get("input_request")
+            if result is not None and input_request is None:
+                self._awaiting_input_signatures.pop(job_id, None)
+                self._resumed_input_signatures.pop(job_id, None)
+                self._runtime_mgr.touch_activity(room_id)
+                return result
+
+            now = time.monotonic()
+            if now - last_check >= KERNEL_CHECK_SECONDS:
+                last_check = now
+                if await self._runtime_mgr.is_kernel_alive(kernel_id):
+                    last_alive = now
+                elif not self._runtime_mgr.has_kernel(kernel_id):
+                    raise KernelDiedError("The kernel was shut down before this cell finished.")
+                elif now - last_alive >= DEAD_KERNEL_GRACE_SECONDS:
+                    raise KernelDiedError("The kernel died before this cell finished.")
+
+            if input_request is None:
                 await asyncio.sleep(0.1)
                 continue
-            input_request = result.get("input_request")
-            if input_request is not None:
-                signature = _input_request_signature(input_request)
-                self._awaiting_input_signatures[job_id] = signature
-                if self._resumed_input_signatures.get(job_id) != signature:
-                    await self._ledger.update_job_status(job_id, JobStatus.AWAITING_INPUT)
-                    self._runtime_mgr.set_runtime_state(room_id, RuntimeState.AWAITING_INPUT)
-                await asyncio.sleep(0.25)
-                continue
-
-            self._awaiting_input_signatures.pop(job_id, None)
-            self._resumed_input_signatures.pop(job_id, None)
-            self._runtime_mgr.touch_activity(room_id)
-            return result
+            signature = _input_request_signature(input_request)
+            self._awaiting_input_signatures[job_id] = signature
+            if self._resumed_input_signatures.get(job_id) != signature:
+                await self._ledger.update_job_status(job_id, JobStatus.AWAITING_INPUT)
+                self._runtime_mgr.set_runtime_state(room_id, RuntimeState.AWAITING_INPUT)
+            await asyncio.sleep(0.25)
 
     async def get_job(self, job_id: str) -> Job | None:
         return await self._ledger.get_job(job_id)
@@ -499,13 +567,9 @@ class ExecutionOrchestrator:
         actor_type: ActorType,
     ) -> None:
         room = self._require_live_room(notebook_id)
-        # If the kernel is running a Hypernote-driven cell on a subshell,
-        # process-wide SIGINT does not reach it. Send a subshell-targeted
-        # interrupt via the kernel's main shell instead.
-        if not self._interrupt_via_subshell(room.kernel_id):
-            await self._runtime_mgr.interrupt_runtime(room.room_id)
-        else:
-            self._runtime_mgr.touch_activity(room.room_id)
+        assert room.kernel_id is not None
+        await self.interrupt_kernel(room.kernel_id)
+        self._runtime_mgr.touch_activity(room.room_id)
         await self._ledger.create_job(
             notebook_id=notebook_id,
             actor_id=actor_id,
@@ -529,32 +593,19 @@ class ExecutionOrchestrator:
             )
         return room
 
-    def _interrupt_via_subshell(self, kernel_id: str | None) -> bool:
-        """Return True iff a subshell-targeted interrupt was sent."""
-        if kernel_id is None:
-            return False
+    async def interrupt_kernel(self, kernel_id: str) -> None:
+        """Stop every cell running on this kernel, whoever started it.
+
+        SIGINT only reaches the main shell, so the subshell gets its own interrupt.
+        """
+        await ensure_async(self._runtime_mgr.kernel_manager.interrupt_kernel(kernel_id))
         get_client = getattr(self._stack, "_get_client", None)
         if get_client is None:
-            return False
-        try:
-            client = get_client(kernel_id)
-        except Exception:
-            logger.debug("could not resolve kernel client for %s", kernel_id, exc_info=True)
-            return False
+            return
+        client = get_client(kernel_id)
         subshell_id = getattr(client, "_hypernote_subshell_id", None)
-        if subshell_id is None:
-            return False
-        try:
-            interrupt_subshell(client, subshell_id)
-        except Exception:
-            logger.exception("subshell interrupt failed for kernel %s", kernel_id)
-            return False
-        logger.info(
-            "sent subshell-targeted interrupt to kernel %s subshell %s",
-            kernel_id,
-            subshell_id,
-        )
-        return True
+        if subshell_id is not None:
+            await interrupt_subshell(client, subshell_id)
 
     async def get_runtime_status(self, notebook_id: str) -> dict[str, Any]:
         return await self._runtime_mgr.get_runtime_status(notebook_id)
@@ -574,6 +625,7 @@ class ExecutionOrchestrator:
         if get_client is None:
             return
 
+        await self._wait_for_kernel_process(kernel_id)
         client = get_client(kernel_id)
         try:
             client.start_channels()
@@ -582,20 +634,28 @@ class ExecutionOrchestrator:
 
         wait_for_ready = getattr(client, "wait_for_ready", None)
         if wait_for_ready is not None:
-            await ensure_async(wait_for_ready(timeout=30))
+            await ensure_async(wait_for_ready(timeout=KERNEL_READY_TIMEOUT_SECONDS))
 
         # Route Hypernote-driven execute_requests through a kernel subshell so
         # the kernel's main shell stays free for concurrent clients (e.g. a
         # JupyterLab tab opened mid-run sending kernel_info_request).
         subshell_id = await ensure_subshell(client)
         install_subshell_routing(client)
-        register_restart_hook(self._runtime_mgr.kernel_manager, kernel_id, client)
+        register_restart_hook(self._runtime_mgr.kernel_manager, kernel_id, client, self._stack)
         if subshell_id is None:
             logger.debug(
                 "kernel %s does not support subshells; falling back to main shell. "
                 "Late-open during long cells will block JupyterLab init for this kernel.",
                 kernel_id,
             )
+
+    async def _wait_for_kernel_process(self, kernel_id: str) -> None:
+        """Wait out an autorestart, which gives the new process new ports."""
+        deadline = time.monotonic() + KERNEL_READY_TIMEOUT_SECONDS
+        while not await self._runtime_mgr.is_kernel_alive(kernel_id):
+            if not self._runtime_mgr.has_kernel(kernel_id) or time.monotonic() >= deadline:
+                raise KernelDiedError(f"Kernel {kernel_id} is not running.")
+            await asyncio.sleep(0.1)
 
     async def list_cells(self, notebook_id: str) -> list[dict[str, Any]]:
         return await self._notebook.list_cells(notebook_id)
@@ -637,24 +697,17 @@ def _validate_position(*, before: str | None, after: str | None) -> None:
 
 
 def _resolve_insert_index(
-    cells: list[dict[str, Any]],
+    ycells: Any,
     *,
     before: str | None,
     after: str | None,
 ) -> int:
     if before is None and after is None:
-        return len(cells)
+        return len(ycells)
     if before is not None:
-        return _find_cell_index(cells, before)
+        return _find_ycell_index(ycells, before)
     assert after is not None
-    return _find_cell_index(cells, after) + 1
-
-
-def _find_cell_index(cells: list[dict[str, Any]], cell_id: str) -> int:
-    for index, cell in enumerate(cells):
-        if cell.get("id") == cell_id:
-            return index
-    raise ValueError(f"Cell {cell_id} not found")
+    return _find_ycell_index(ycells, after) + 1
 
 
 def _find_ycell_index(ycells: Any, cell_id: str) -> int:

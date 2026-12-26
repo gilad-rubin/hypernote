@@ -261,7 +261,9 @@ reports the file paths under `saved_images`.
   execution results
 
 The cells file must contain a JSON array. Each object supports `source`,
-optional `type` or `cell_type` (`code` or `markdown`), and optional `id`:
+optional `type` or `cell_type` (`code` or `markdown`), and optional `id`. An
+`id` that the notebook already uses is refused, so before you run the same file
+again, change the ids or use `edit replace` and `exec` on the existing cells:
 
 ```json
 [

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import queue
 import time
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
@@ -209,7 +210,7 @@ async def test_interrupt_subshell_terminates_busy_cell(kernel_client):
     await _wait_for_iopub_busy(kernel_client, exec_msg_id, timeout=5.0)
 
     interrupt_start = time.monotonic()
-    interrupt_subshell(kernel_client, subshell_id)
+    await interrupt_subshell(kernel_client, subshell_id)
 
     exec_reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
     interrupt_elapsed = time.monotonic() - interrupt_start
@@ -219,6 +220,92 @@ async def test_interrupt_subshell_terminates_busy_cell(kernel_client):
     assert interrupt_elapsed < 3.0, (
         f"interrupt took {interrupt_elapsed:.2f}s — should be sub-second"
     )
+
+
+async def _run_in_subshell(client, code: str, timeout: float = 5.0) -> dict:
+    msg_id = client.execute(code, allow_stdin=False)
+    return await _read_until_parent(client.shell_channel, msg_id, timeout=timeout)
+
+
+async def _wait_for_stream(client, parent_msg_id: str, timeout: float = 5.0) -> None:
+    async def read() -> None:
+        while True:
+            msg = await client.iopub_channel.get_msg(timeout=timeout)
+            if msg["msg_type"] == "stream" and msg["parent_header"].get("msg_id") == parent_msg_id:
+                return
+
+    await asyncio.wait_for(read(), timeout=timeout)
+
+
+async def test_interrupt_leaves_an_idle_subshell_usable(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    assert (await _run_in_subshell(kernel_client, "value = 1"))["content"]["status"] == "ok"
+
+    await interrupt_subshell(kernel_client, subshell_id)
+
+    reply = await _run_in_subshell(kernel_client, "assert value == 1")
+    assert reply["content"]["status"] == "ok"
+
+
+_DELIVER_INTERRUPTS_LATE = """
+import ctypes, time
+_deliver = ctypes.pythonapi.PyThreadState_SetAsyncExc
+def _deliver_late(ident, exception):
+    if exception is not None:
+        time.sleep(1.5)
+    return _deliver(ident, exception)
+ctypes.pythonapi.PyThreadState_SetAsyncExc = _deliver_late
+"""
+
+
+async def test_interrupt_that_lands_as_the_cell_ends_leaves_the_subshell_usable(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    await _run_in_subshell(kernel_client, _DELIVER_INTERRUPTS_LATE)
+    exec_msg_id = kernel_client.execute(
+        "import time\nprint('started', flush=True)\ntime.sleep(0.5)", allow_stdin=False
+    )
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    await interrupt_subshell(kernel_client, subshell_id)
+
+    await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
+    following = await _run_in_subshell(kernel_client, "pass")
+    assert following["content"]["status"] == "ok"
+
+
+async def test_interrupt_stops_a_cell_that_is_awaiting(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    exec_msg_id = kernel_client.execute(
+        "import asyncio\nprint('started', flush=True)\nawait asyncio.sleep(20)",
+        allow_stdin=False,
+    )
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    await interrupt_subshell(kernel_client, subshell_id)
+
+    reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
+    assert reply["content"]["status"] == "error"
+    following = await _run_in_subshell(kernel_client, "pass")
+    assert following["content"]["status"] == "ok"
+
+
+async def test_interrupt_reaches_the_subshell_while_the_main_shell_is_busy(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    main_shell_execute = kernel_client.execute
+    install_subshell_routing(kernel_client)
+    busy_loop = "import time\nprint('started', flush=True)\nfor _ in range(160): time.sleep(0.05)"
+    main_msg_id = main_shell_execute(busy_loop, allow_stdin=False)
+    await _wait_for_stream(kernel_client, main_msg_id)
+    exec_msg_id = kernel_client.execute(busy_loop, allow_stdin=False)
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    await interrupt_subshell(kernel_client, subshell_id)
+
+    reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=3.0)
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
 
 
 def test_cleanup_after_restart_evicts_nbmodel_state():
@@ -316,27 +403,20 @@ def test_cleanup_after_restart_is_safe_when_kernel_unknown():
     cleanup_after_restart(_EmptyStack(), "unknown-kernel")  # should not raise
 
 
-async def test_register_restart_hook_clears_subshell_on_restart(kernel_client):
-    """Simulating the autorestarter firing should drop the cached subshell id."""
-    subshell_id = await ensure_subshell(kernel_client)
-    assert subshell_id is not None
+async def test_restart_hook_evicts_the_dead_kernels_client(kernel_client):
+    await ensure_subshell(kernel_client)
     install_subshell_routing(kernel_client)
+    stack = SimpleNamespace(_ExecutionStack__kernel_clients={"test-kernel": kernel_client})
 
     km_stub = _StubKernelManager()
-    register_restart_hook(km_stub, "test-kernel", kernel_client)
-
-    # Idempotent — a second registration is a no-op.
-    register_restart_hook(km_stub, "test-kernel", kernel_client)
+    register_restart_hook(km_stub, "test-kernel", kernel_client, stack)
+    register_restart_hook(km_stub, "test-kernel", kernel_client, stack)
     assert len(km_stub.callbacks) == 1
     kernel_id, callback, event = km_stub.callbacks[0]
     assert kernel_id == "test-kernel"
     assert event == "restart"
 
     callback()
-    assert not has_subshell(kernel_client)
 
-    # Routing should still be installed; the next ensure_subshell should
-    # request a new id from the (still-running) kernel.
-    new_id = await ensure_subshell(kernel_client)
-    assert new_id is not None
-    assert new_id != subshell_id
+    assert stack._ExecutionStack__kernel_clients == {}
+    assert not has_subshell(kernel_client)

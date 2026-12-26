@@ -72,18 +72,23 @@ the full mechanism.
 Native JupyterLab toolbar/keyboard actions are wired transparently:
 
 - **Stop / interrupt** — Hypernote's extension overrides
-  `POST /api/kernels/{id}/interrupt`. When a Hypernote runtime owns the
-  kernel, the override raises `KeyboardInterrupt` in the subshell thread
-  via `PyThreadState_SetAsyncExc`. For non-Hypernote kernels it falls
-  back to the default `KernelManager.interrupt_kernel` (process SIGINT).
+  `POST /api/kernels/{id}/interrupt`. Stop ends every cell running on the
+  kernel, on the main shell and in Hypernote's subshell, whoever started it.
+  `hypernote interrupt` does the same.
 - **Restart** — Hypernote's extension overrides
   `POST /api/kernels/{id}/restart`. After the kernel process restarts the
   override evicts nbmodel's stale kernel client + worker and clears the
   cached subshell id. The next execute rebuilds against the fresh kernel.
-- **Run cell from Lab** — Lab's `notebook:run-cell` posts an ordinary
-  `execute_request` on the kernel's main shell (no `subshell_id`), which
-  is the unblocked side. It runs concurrently with whatever Hypernote is
-  doing on the subshell. Because they share `globals()`, take care if
+- **Crash or shutdown** — the running job ends as `failed`, its cell gets a
+  `KernelDied` error output, and the next queued job runs on the restarted
+  kernel. Variables from before the crash are gone.
+- **Run a notebook cell from Lab** — nbmodel's Lab extension sends the cell to
+  the server, which runs it through the same per-kernel queue as Hypernote's
+  cells. It waits for the cell before it, and after Hypernote's first run it
+  runs in the subshell too.
+- **Run code from another client** — a Lab console, VS Code or any client that
+  talks to the kernel directly uses the main shell, so its code runs
+  concurrently with Hypernote's. Because they share `globals()`, take care if
   agent and human manipulate the same variables simultaneously.
 
 Subshells are a kernel-side feature (ipykernel 7+, JEP 91). For non-IPython

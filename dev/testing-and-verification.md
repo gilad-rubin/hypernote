@@ -34,6 +34,8 @@ uv run python -m pytest -q
 
 - use unique notebook paths per test
 - browser tests should also use unique JupyterLab workspace URLs
+- CI runs the live and browser tests on three `pytest-xdist` workers, each with
+  its own server, so a test must not depend on another test's notebook or kernel
 - assert semantic progress, not fragile timestamps
 - when browser-visible execution behavior changes, verify both:
   - job state

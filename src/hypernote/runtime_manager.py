@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
+from jupyter_core.utils import ensure_async
 from tornado import web
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,10 @@ class RuntimeKernelMismatchError(RuntimeError):
         self.notebook_id = notebook_id
         self.active_kernel_name = active_kernel_name
         self.requested_kernel_name = requested_kernel_name
+
+
+class KernelDiedError(RuntimeError):
+    """Raised when the kernel running a job stops before the job finishes."""
 
 
 class RuntimeState(str, Enum):
@@ -236,14 +241,13 @@ class RuntimeManager:
         await self._notify_notebook_stopped(room.notebook_id)
         return room
 
-    async def interrupt_runtime(self, room_id: str) -> None:
-        room = self._rooms.get(room_id)
-        if room is None:
-            raise ValueError(f"Room {room_id} not found")
-        if not room.kernel_id or not room.is_live:
-            raise ValueError(f"Room {room_id} has no live kernel")
-        await self._kernel_manager.interrupt_kernel(room.kernel_id)
-        room.last_activity = time.time()
+    def has_kernel(self, kernel_id: str) -> bool:
+        return kernel_id in self._kernel_manager
+
+    async def is_kernel_alive(self, kernel_id: str) -> bool:
+        return self.has_kernel(kernel_id) and bool(
+            await ensure_async(self._kernel_manager.is_alive(kernel_id))
+        )
 
     async def get_runtime_status(self, notebook_id: str) -> dict[str, Any]:
         room = await self._load_or_refresh_room(notebook_id)

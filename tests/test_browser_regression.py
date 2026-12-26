@@ -261,6 +261,51 @@ def test_lab_interrupt_button_stops_subshell_routed_cell(page, live_server: Live
         )
 
 
+def test_lab_interrupt_button_stops_a_persons_cell_after_hypernote_ran(
+    page, live_server: LiveServer
+):
+    notebook_path = unique_notebook_path("hypernote-browser-person-interrupt")
+    workspace = unique_workspace("person-interrupt")
+    persons_source = streaming_cell_source(
+        cell_label="persons-own-cell",
+        markers=[f"person-tick-{i}" for i in range(30)],
+        delay_seconds=1.0,
+    )
+    with httpx.Client(
+        base_url=live_server.base_url,
+        headers=auth_headers(live_server.token),
+        timeout=30,
+    ) as client:
+        create_notebook_sync(
+            client,
+            notebook_path,
+            code_cell("cell-a", "print('hypernote-cell')"),
+            code_cell("cell-b", persons_source),
+        )
+    nb = hypernote.connect(
+        notebook_path,
+        server=live_server.base_url,
+        token=live_server.token or None,
+    )
+    assert nb.cells["cell-a"].run().wait(timeout=30).status.value == "succeeded"
+
+    page.goto(
+        build_lab_url(live_server.base_url, notebook_path, workspace, live_server.token),
+        wait_until="domcontentloaded",
+    )
+    page.wait_for_selector(".jp-Notebook", state="visible", timeout=30000)
+    cell = _wait_for_cell(page, "persons-own-cell")
+    cell.locator(".cm-content").click()
+    page.keyboard.press("Control+Enter")
+    _wait_for_condition(lambda: "person-tick-1" in _cell_text(cell), timeout=20)
+
+    page.keyboard.press("KeyI")
+    page.keyboard.press("KeyI")
+
+    _wait_for_condition(lambda: "KeyboardInterrupt" in _cell_text(cell), timeout=5)
+    assert nb.cells["cell-a"].run().wait(timeout=15).status.value == "succeeded"
+
+
 def test_lab_restart_button_lets_subsequent_cells_run(page, live_server: LiveServer):
     """A POST to /api/kernels/{id}/restart (Lab's Restart button) cleans up
     Hypernote's subshell state and nbmodel's stale kernel client, so the

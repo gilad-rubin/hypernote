@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import urllib.parse
+import uuid
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable
 
@@ -12,7 +13,7 @@ import tornado.web
 from jupyter_server.base.handlers import APIHandler
 
 from hypernote.actor_ledger import ActorType, JobStatus
-from hypernote.execution_orchestrator import ExecutionOrchestrator
+from hypernote.execution_orchestrator import DuplicateCellIdError, ExecutionOrchestrator
 from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS
 from hypernote.runtime_manager import RuntimeKernelMismatchError
 
@@ -110,6 +111,8 @@ class NotebookDocumentHandler(BaseHypernoteHandler):
         body = self.get_json_body()
         try:
             model = await orch.notebook_accessor.create_notebook(notebook_id, body)
+        except DuplicateCellIdError as exc:
+            raise tornado.web.HTTPError(409, reason=str(exc)) from exc
         except Exception as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
         self.write_json(model)
@@ -145,7 +148,7 @@ class NotebookCellsHandler(BaseHypernoteHandler):
         body = self.get_json_body()
         actor_id, actor_type = self.get_actor()
         cell_type = body.get("cell_type", "code")
-        cell_id = body.get("id")
+        cell_id = body.get("id") or uuid.uuid4().hex[:12]
         source = body.get("source", "")
         cell = {
             "id": cell_id,
@@ -163,6 +166,8 @@ class NotebookCellsHandler(BaseHypernoteHandler):
                 before=body.get("before"),
                 after=body.get("after"),
             )
+        except DuplicateCellIdError as exc:
+            raise tornado.web.HTTPError(409, reason=str(exc)) from exc
         except ValueError as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
         await orch.ledger.update_cell_attribution(
@@ -408,28 +413,14 @@ class InterruptHandler(BaseHypernoteHandler):
 class KernelInterruptInterceptHandler(BaseHypernoteHandler):
     """Override Jupyter Server's POST /api/kernels/{kernel_id}/interrupt.
 
-    JupyterLab's Stop button posts to this route. The default Jupyter Server
-    handler calls `KernelManager.interrupt_kernel`, which sends a process-wide
-    SIGINT — that does not reach a Hypernote-routed cell running in a kernel
-    subshell. We intercept the route, route subshell-aware interrupt when a
-    Hypernote runtime owns this kernel, and otherwise fall back to the
-    default behavior so non-Hypernote-driven cells (running on the main
-    shell) still get interrupted normally.
+    JupyterLab's Stop button posts here. The default handler's SIGINT stops the
+    main shell but never reaches a cell in Hypernote's subshell.
     """
 
     @tornado.web.authenticated
     async def post(self, kernel_id: str) -> None:
         orch = await self.get_orch()
-        if orch._interrupt_via_subshell(kernel_id):  # noqa: SLF001 - intentional
-            self.set_status(204)
-            self.finish()
-            return
-
-        # Default fallback: process-wide SIGINT. Let typed HTTPErrors
-        # (e.g. 404 from MultiKernelManager when kernel_id is unknown)
-        # propagate naturally so Lab keeps its UX for those cases.
-        kernel_manager = self.settings["kernel_manager"]
-        await _ensure_async(kernel_manager.interrupt_kernel(kernel_id))
+        await orch.interrupt_kernel(kernel_id)
         self.set_status(204)
         self.finish()
 
