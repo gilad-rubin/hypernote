@@ -44,7 +44,7 @@ concurrency:
 jobs:
   resolve-version:
     if: ${{ github.event_name != 'push' || github.actor != 'github-actions[bot]' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which the locked Playwright 1.58.0 does not support
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       publish_to_pypi: ${{ steps.resolve.outputs.publish_to_pypi }}
@@ -106,7 +106,7 @@ jobs:
   build:
     needs: resolve-version
     if: ${{ needs.resolve-version.outputs.should_release == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which the locked Playwright 1.58.0 does not support
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -196,7 +196,7 @@ jobs:
       - resolve-version
       - build
     if: ${{ needs.resolve-version.outputs.publish_to_pypi == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which the locked Playwright 1.58.0 does not support
     environment:
       name: pypi
     permissions:
@@ -229,7 +229,7 @@ jobs:
       - build
       - publish-pypi
     if: ${{ !cancelled() && needs.publish-pypi.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which the locked Playwright 1.58.0 does not support
     permissions:
       contents: write
     steps:
