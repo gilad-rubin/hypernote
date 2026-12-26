@@ -46,6 +46,9 @@ Jupyter shared document + kernel/session primitives
 - starts and stops of one notebook's runtime hold one lock, and so does opening its
   shared document (the same lock Jupyter's websocket handler takes), so
   simultaneous first requests share one kernel and one document
+- Jupyter drops a shared document a minute after its last tab closes, but not while
+  nbmodel has an unfinished run for it, whoever started it, or a save is unfinished;
+  the drop is retried, so the document is still released once the run ends
 - queued jobs remain strongly owned by the execution orchestrator until they
   finish, and extension shutdown drains them before runtime cleanup
 - interrupt and stdin require an existing live runtime; control operations do

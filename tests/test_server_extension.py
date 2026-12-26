@@ -53,7 +53,7 @@ async def test_extension_start_hook_eagerly_validates_nbmodel_contract():
     )
 
     with pytest.raises(RuntimeError, match="incompatible jupyter-server-nbmodel"):
-        await ext.start_extension()
+        await ext._start_jupyter_server_extension(ext.serverapp)
 
 
 @pytest.mark.asyncio

@@ -541,7 +541,7 @@ requires-dist = [
     { name = "jupyter-collaboration", specifier = ">=3.0" },
     { name = "jupyter-core", specifier = ">=5.1" },
     { name = "jupyter-docprovider", specifier = ">=2.0" },
-    { name = "jupyter-server", specifier = ">=2.0" },
+    { name = "jupyter-server", specifier = ">=2.16" },
     { name = "jupyter-server-nbmodel", specifier = "==0.1.1a4" },
     { name = "jupyter-server-ydoc", specifier = ">=1.0" },
     { name = "jupyterlab", specifier = ">=4.0" },
