@@ -513,12 +513,14 @@ dependencies = [
     { name = "click" },
     { name = "httpx" },
     { name = "jupyter-collaboration" },
+    { name = "jupyter-core" },
     { name = "jupyter-docprovider" },
     { name = "jupyter-server" },
     { name = "jupyter-server-nbmodel" },
     { name = "jupyter-server-ydoc" },
     { name = "jupyterlab" },
     { name = "pycrdt" },
+    { name = "tornado" },
 ]
 
 [package.optional-dependencies]
@@ -537,6 +539,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "jupyter-collaboration", specifier = ">=3.0" },
+    { name = "jupyter-core", specifier = ">=5.1" },
     { name = "jupyter-docprovider", specifier = ">=2.0" },
     { name = "jupyter-server", specifier = ">=2.0" },
     { name = "jupyter-server-nbmodel", specifier = "==0.1.1a4" },
@@ -550,6 +553,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
+    { name = "tornado", specifier = ">=6.2" },
 ]
 provides-extras = ["dev"]
 
