@@ -167,7 +167,7 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
   - opens a browser tab by default; use `--no-browser` to keep the same server without opening a tab
   - uses Jupyter's temporary real-time collaboration journal; the `.ipynb` remains the durable notebook artifact
 - agent automation that does not want an automatic Lab tab should redirect
-  long-running server output, for example
+  long-running server output (run `mkdir -p tmp` first), for example
   `uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &`,
   and surface only the URL or the relevant startup failure. If the user wants
   the browser opened during setup, omit `--no-browser`.
@@ -180,6 +180,7 @@ Minimal headless smoke test:
 ```bash
 uv run hypernote setup doctor
 # only if the Hypernote API is unreachable and quiet headless setup is desired:
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break
