@@ -249,6 +249,34 @@ async def test_interrupt_leaves_an_idle_subshell_usable(kernel_client):
     assert reply["content"]["status"] == "ok"
 
 
+_DELIVER_INTERRUPTS_LATE = """
+import ctypes, time
+_deliver = ctypes.pythonapi.PyThreadState_SetAsyncExc
+def _deliver_late(ident, exception):
+    if exception is not None:
+        time.sleep(1.5)
+    return _deliver(ident, exception)
+ctypes.pythonapi.PyThreadState_SetAsyncExc = _deliver_late
+"""
+
+
+async def test_interrupt_that_lands_as_the_cell_ends_leaves_the_subshell_usable(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    await _run_in_subshell(kernel_client, _DELIVER_INTERRUPTS_LATE)
+    exec_msg_id = kernel_client.execute(
+        "import time\nprint('started', flush=True)\ntime.sleep(0.5)", allow_stdin=False
+    )
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    snippet_id = interrupt_subshell(kernel_client, subshell_id)
+
+    await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
+    await _read_until_parent(kernel_client.shell_channel, snippet_id, timeout=5.0)
+    following = await _run_in_subshell(kernel_client, "pass")
+    assert following["content"]["status"] == "ok"
+
+
 async def test_interrupt_stops_a_cell_that_is_awaiting(kernel_client):
     subshell_id = await ensure_subshell(kernel_client)
     install_subshell_routing(kernel_client)

@@ -439,6 +439,17 @@ async def test_stop_ends_a_persons_cell_on_a_kernel_hypernote_used(
     assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
 
 
+async def test_stop_never_reaches_a_run_sent_after_it(hypernote_api, jupyter_api):
+    _, notebook = await _notebook_with(jupyter_api, "hypernote-stop-then-run", quick="print(1)")
+    warm_up = await _execute(hypernote_api, notebook, "quick")
+    assert await _final_status(hypernote_api, warm_up, timeout=30) == "succeeded"
+
+    for _ in range(25):
+        (await hypernote_api.post(f"{notebook}/interrupt", json={})).raise_for_status()
+        following = await _execute(hypernote_api, notebook, "quick")
+        assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
+
+
 @pytest.mark.parametrize(
     "fatal",
     [
