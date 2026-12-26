@@ -1,8 +1,8 @@
 """NotebookRoom-based runtime lifecycle management.
 
 Jupyter owns sessions and kernels. Hypernote keeps a thin control plane over
-those Jupyter primitives so runtimes have explicit attach/detach/retain/evict
-semantics instead of being implicitly owned by a UI tab or CLI process.
+those Jupyter primitives so runtimes have explicit start/stop/evict semantics
+instead of being implicitly owned by a UI tab or CLI process.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from jupyter_core.utils import ensure_async
 from tornado import web
@@ -105,6 +106,7 @@ class RuntimeManager:
         self._rooms: dict[str, NotebookRoom] = {}
         self._notebook_to_room: dict[str, str] = {}
         self._gc_task: asyncio.Task | None = None
+        self._lifecycle_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
     def kernel_manager(self) -> Any:
@@ -127,12 +129,24 @@ class RuntimeManager:
             rooms = [room for room in rooms if room.notebook_id == notebook_id]
         return list(rooms)
 
+    def _lifecycle_lock(self, notebook_id: str) -> asyncio.Lock:
+        """The lock that makes a notebook's starts and stops wait for each other."""
+        return self._lifecycle_locks.setdefault(notebook_id, asyncio.Lock())
+
     async def ensure_room(
         self,
         notebook_id: str,
         kernel_name: str | None = None,
     ) -> NotebookRoom:
         """Ensure a live room exists for ``notebook_id`` without attaching a client."""
+        async with self._lifecycle_lock(notebook_id):
+            return await self._ensure_room_locked(notebook_id, kernel_name)
+
+    async def _ensure_room_locked(
+        self,
+        notebook_id: str,
+        kernel_name: str | None,
+    ) -> NotebookRoom:
         desired_kernel_name = kernel_name or "python3"
         existing = await self._load_or_refresh_room(notebook_id)
         if existing is not None and existing.is_live:
@@ -172,7 +186,7 @@ class RuntimeManager:
                 room.kernel_id,
             )
             return room
-        except Exception:
+        except BaseException:
             room.state = RuntimeState.FAILED
             logger.exception("Failed to open room for notebook %s", notebook_id)
             raise
@@ -215,7 +229,11 @@ class RuntimeManager:
         room = self._rooms.get(room_id)
         if room is None:
             raise ValueError(f"Room {room_id} not found")
-        if room.state in {RuntimeState.STOPPED, RuntimeState.STOPPING}:
+        async with self._lifecycle_lock(room.notebook_id):
+            return await self._stop_room_locked(room)
+
+    async def _stop_room_locked(self, room: NotebookRoom) -> NotebookRoom:
+        if room.state == RuntimeState.STOPPED:
             return room
 
         room.state = RuntimeState.STOPPING
@@ -301,32 +319,33 @@ class RuntimeManager:
             room.last_activity = time.time()
 
     async def gc_sweep(self) -> list[str]:
-        now = time.time()
-        to_stop: list[str] = []
-        for room in self._rooms.values():
-            if room.state in {
-                RuntimeState.STOPPING,
-                RuntimeState.STOPPED,
-                RuntimeState.FAILED,
-            }:
-                continue
-
-            idle = (
-                room.state == RuntimeState.LIVE_DETACHED
-                and not room.active_jobs
-                and now - room.last_activity > self._policy.idle_ttl_seconds
-            )
-            if idle:
-                to_stop.append(room.room_id)
-
         stopped: list[str] = []
-        for room_id in to_stop:
+        for room in list(self._rooms.values()):
+            if not self._is_idle(room):
+                continue
             try:
-                await self.stop_runtime(room_id)
-                stopped.append(room_id)
+                await self.stop_runtime(room.room_id)
+                stopped.append(room.room_id)
             except Exception:
-                logger.exception("GC failed to stop room %s", room_id)
+                logger.exception("GC failed to stop room %s", room.room_id)
         return stopped
+
+    def _is_idle(self, room: NotebookRoom) -> bool:
+        """Whether neither Hypernote nor anyone else used this room's kernel lately.
+
+        An attached client does not count as use, because nothing reports that it left.
+        """
+        if not room.is_live or room.active_jobs:
+            return False
+        last_activity = room.last_activity
+        if room.kernel_id in self._kernel_manager:
+            kernel = self._kernel_manager.get_kernel(room.kernel_id)
+            if getattr(kernel, "execution_state", None) == "busy":
+                return False
+            kernel_activity = getattr(kernel, "last_activity", None)
+            if kernel_activity is not None:
+                last_activity = max(last_activity, kernel_activity.timestamp())
+        return time.time() - last_activity > self._policy.idle_ttl_seconds
 
     async def start_gc_loop(self) -> None:
         if self._gc_task is not None and not self._gc_task.done():
@@ -360,6 +379,8 @@ class RuntimeManager:
     async def _load_or_refresh_room(self, notebook_id: str) -> NotebookRoom | None:
         room = self.get_room_for_notebook(notebook_id)
         if room is not None:
+            if room.state == RuntimeState.STARTING:
+                return room
             if room.kernel_id and room.kernel_id in self._kernel_manager:
                 return room
             if room.state not in {RuntimeState.STOPPED, RuntimeState.FAILED}:
@@ -369,7 +390,10 @@ class RuntimeManager:
         try:
             session = await self._session_manager.get_session(path=notebook_id)
         except web.HTTPError:
-            return None
+            return self.get_room_for_notebook(notebook_id)
+        room = self.get_room_for_notebook(notebook_id)
+        if room is not None:
+            return room
 
         room = NotebookRoom(
             room_id=uuid.uuid4().hex[:12],

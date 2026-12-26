@@ -25,6 +25,9 @@ class JobStatus(str, Enum):
     INTERRUPTED = "interrupted"
 
 
+FINAL_JOB_STATUSES = frozenset({JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.INTERRUPTED})
+
+
 class ActorType(str, Enum):
     HUMAN = "human"
     AGENT = "agent"
@@ -76,6 +79,7 @@ class Ledger(Protocol):
         action: JobAction,
         target_cells: str | None = None,
         runtime_id: str | None = None,
+        status: JobStatus = JobStatus.QUEUED,
     ) -> Job: ...
 
     async def update_job_status(
@@ -155,7 +159,11 @@ class MemoryLedger:
         action: JobAction,
         target_cells: str | None = None,
         runtime_id: str | None = None,
+        status: JobStatus = JobStatus.QUEUED,
     ) -> Job:
+        """Record a job. An action that is already done is recorded with its final status."""
+        now = time.time()
+        completed_at = now if status in FINAL_JOB_STATUSES else None
         async with self._lock:
             job = Job(
                 job_id=uuid.uuid4().hex[:12],
@@ -163,8 +171,10 @@ class MemoryLedger:
                 actor_id=actor_id,
                 actor_type=actor_type,
                 action=action,
-                status=JobStatus.QUEUED,
-                created_at=time.time(),
+                status=status,
+                created_at=now,
+                started_at=completed_at,
+                completed_at=completed_at,
                 runtime_id=runtime_id,
                 target_cells=target_cells,
                 request_uids=[],
@@ -189,11 +199,7 @@ class MemoryLedger:
             job.status = status
             if status == JobStatus.RUNNING and job.started_at is None:
                 job.started_at = now
-            if status in {
-                JobStatus.SUCCEEDED,
-                JobStatus.FAILED,
-                JobStatus.INTERRUPTED,
-            }:
+            if status in FINAL_JOB_STATUSES:
                 job.completed_at = now
             if runtime_id is not None:
                 job.runtime_id = runtime_id
@@ -321,18 +327,21 @@ class MemoryLedger:
         if max_completed < 0:
             return
 
-        completed_ids = [
+        completed_runs: list[str] = []
+        completed_controls: list[str] = []
+        for job_id in self._job_ids_by_notebook.get(notebook_id, []):
+            job = self._jobs_by_id.get(job_id)
+            if job is not None and job.status in FINAL_JOB_STATUSES:
+                is_run = job.action == JobAction.EXECUTE
+                (completed_runs if is_run else completed_controls).append(job_id)
+        stale_ids = {
             job_id
-            for job_id in self._job_ids_by_notebook.get(notebook_id, [])
-            if self._jobs_by_id.get(job_id) is not None
-            and self._jobs_by_id[job_id].status
-            in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.INTERRUPTED}
-        ]
-        overflow = len(completed_ids) - max_completed
-        if overflow <= 0:
+            for completed in (completed_runs, completed_controls)
+            for job_id in completed[: max(0, len(completed) - max_completed)]
+        }
+        if not stale_ids:
             return
 
-        stale_ids = set(completed_ids[:overflow])
         self._job_ids_by_notebook[notebook_id] = [
             job_id
             for job_id in self._job_ids_by_notebook.get(notebook_id, [])

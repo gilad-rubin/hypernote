@@ -13,7 +13,11 @@ import tornado.web
 from jupyter_server.base.handlers import APIHandler
 
 from hypernote.actor_ledger import ActorType, JobStatus
-from hypernote.execution_orchestrator import DuplicateCellIdError, ExecutionOrchestrator
+from hypernote.execution_orchestrator import (
+    DuplicateCellIdError,
+    ExecutionOrchestrator,
+    NotCodeCellError,
+)
 from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS
 from hypernote.runtime_manager import RuntimeKernelMismatchError
 
@@ -153,9 +157,7 @@ class NotebookCellsHandler(BaseHypernoteHandler):
         cell = {
             "id": cell_id,
             "cell_type": cell_type,
-            "execution_count": None,
             "metadata": body.get("metadata", {}),
-            "outputs": [],
             "source": source,
         }
         orch = await self.get_orch()
@@ -258,6 +260,8 @@ class NotebookCellClearOutputsHandler(BaseHypernoteHandler):
         orch = await self.get_orch()
         try:
             cell = await orch.notebook_accessor.clear_outputs(notebook_id, cell_id)
+        except NotCodeCellError as exc:
+            raise tornado.web.HTTPError(400, reason=str(exc)) from exc
         except ValueError as exc:
             raise tornado.web.HTTPError(404, reason=str(exc)) from exc
         await orch.ledger.update_cell_attribution(

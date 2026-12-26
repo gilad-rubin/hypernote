@@ -14,6 +14,8 @@ free to answer `kernel_info_request`, `comm_info_request`, etc. immediately.
 This module provides these operations against a `jupyter_client`
 `AsyncKernelClient`:
 
+* `wait_for_kernel(client, timeout)` — waits until a new client can reach the
+  kernel, without waiting for the code another client runs on the main shell.
 * `ensure_subshell(client)` — sends `create_subshell_request` on the kernel's
   control channel and caches the returned `subshell_id` on the client. The
   control channel is unblocked by an in-flight `execute_request`, so this
@@ -57,6 +59,8 @@ import time
 import uuid
 from typing import Any
 
+from jupyter_server_nbmodel.execution_stack import NO_RESULT
+
 logger = logging.getLogger(__name__)
 
 _SUBSHELL_ID_ATTR = "_hypernote_subshell_id"
@@ -95,6 +99,32 @@ def validate_nbmodel_internals(execution_stack: Any) -> None:
             "incompatible jupyter-server-nbmodel: ExecutionStack is missing "
             f"required attributes {missing}; reinstall Hypernote's pinned dependencies"
         )
+
+
+async def wait_for_kernel(client: Any, timeout: float) -> None:
+    """Wait until the kernel answers a new client and its output arrives there.
+
+    jupyter_client's ``wait_for_ready`` asks only the main shell, which answers
+    between cells. The control channel answers while a cell runs; a kernel that
+    ignores the request there still answers on the main shell.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        client.kernel_info()
+        client.control_channel.send(client.session.msg("kernel_info_request", {}))
+        for channel in (client.control_channel, client.shell_channel):
+            try:
+                reply = await channel.get_msg(timeout=0.5)
+                if reply["msg_type"] != "kernel_info_reply":
+                    continue
+                client._handle_kernel_info_reply(reply)  # noqa: SLF001 - sets the protocol version
+                await client.iopub_channel.get_msg(timeout=0.2)
+                return
+            except queue.Empty:
+                continue
+        if not await client.is_alive():
+            raise RuntimeError("The kernel died before it was ready.")
+    raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.")
 
 
 async def ensure_subshell(client: Any) -> str | None:
@@ -392,6 +422,21 @@ def register_restart_hook(
 
     add_callback(kernel_id, on_restart)
     client._hypernote_restart_hook_installed = True  # noqa: SLF001 - intentional patch attr
+
+
+def clear_ended_input_request(execution_stack: Any, kernel_id: str, request_uid: str) -> None:
+    """Drop the input request of a cell that has ended without an answer.
+
+    nbmodel reports the request instead of the cell's result until it is answered,
+    so an interrupted ``input()`` would look as if it still waited.
+    """
+    results = getattr(execution_stack, "_ExecutionStack__execution_results", {})
+    pending_inputs = getattr(execution_stack, "_ExecutionStack__pending_inputs", {})
+    pending = pending_inputs.get(kernel_id)
+    if pending is None or pending.request_id != request_uid:
+        return
+    if results.get(kernel_id, {}).get(request_uid, NO_RESULT) is not NO_RESULT:
+        pending.clear()
 
 
 def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:

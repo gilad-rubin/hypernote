@@ -884,7 +884,7 @@ def _job_result_hints(
                 _job_hint(f"hypernote ix {shlex.quote(path)} -s 'print(42)'"),
             ]
         )
-    if job.status == JobStatus.FAILED and first_cell_id is not None:
+    if job.status in FAILED_JOB_STATUSES and first_cell_id is not None:
         return _dedupe_hints(
             [
                 _job_hint(
