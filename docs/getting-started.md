@@ -2,21 +2,20 @@
 
 ## Install
 
+Add Hypernote to the project that owns the notebooks, so that kernels and
+notebook paths line up with it. The project needs a `pyproject.toml` and Python
+3.11 through 3.13:
+
+```bash
+uv add hypernote --dev
+```
+
 The default install includes the JupyterLab integration stack Hypernote needs:
 JupyterLab, shared-document support, server-side notebook execution, and the
 Hypernote server extension.
 
-- `hypernote`
-  - SDK, CLI, Hypernote JupyterLab server integration, and shared-document execution path
-- `hypernote[dev]`
-  - default install plus local development, test, lint, and browser-validation tooling
-
-Examples:
-
-```bash
-uv sync
-uv sync --extra dev
-```
+Run every command on this page from that project's root. To change Hypernote
+itself, see [Contributing](../CONTRIBUTING.md).
 
 ## Server prerequisite
 
@@ -39,6 +38,7 @@ If no Hypernote API is reachable, bootstrap the server:
 
 ```bash
 # quiet automation form; omit --no-browser if you want setup to open JupyterLab
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break
@@ -64,9 +64,6 @@ temporary server-local state. Saved notebook contents and outputs still persist
 in the `.ipynb`; unsaved live collaboration changes are not recovered through a
 project-local database after a server crash.
 
-If the notebook belongs to another repo, install Hypernote there (`uv add hypernote --dev`)
-and run the same bootstrap command from that repo.
-
 ## CLI happy path
 
 Assuming `setup doctor` shows a usable server:
@@ -89,6 +86,7 @@ and keep the run to setup, create, execute:
 ```bash
 uv run hypernote setup doctor
 # only if the Hypernote API is unreachable and quiet headless setup is desired:
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break
@@ -161,6 +159,17 @@ uv run hypernote ix "$notebook_path" --cells-file tmp/cells.json --brief
 ```
 
 ## SDK happy path
+
+The CLI discovers the token that `setup serve` generated, but the SDK does not:
+without one, `connect` fails with `403`. Pass `token=` to `connect`, or set
+`HYPERNOTE_TOKEN`. When you export it before `setup serve`, the server, the CLI,
+and the SDK all use the same token:
+
+```bash
+export HYPERNOTE_TOKEN="$(uv run python -c 'import secrets; print(secrets.token_hex(16))')"
+```
+
+For a server that is already running, `uv run jupyter server list` shows its token.
 
 If you want an exactly empty notebook, create it first:
 

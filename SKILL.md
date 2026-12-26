@@ -48,6 +48,7 @@ or JupyterLab collaboration behavior is failing.
 **If no server is running, start one from the repo that owns the notebook:**
 
 ```bash
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 ```
 
@@ -74,6 +75,7 @@ if it's backgrounded, find its pid with `lsof -ti :8888` and kill it.
 **If port 8888 is taken**, use a different port and point all commands at it:
 
 ```bash
+mkdir -p tmp
 uv run hypernote setup serve --port 8889 --no-browser > tmp/hypernote-serve-8889.log 2>&1 &
 uv run hypernote --server http://127.0.0.1:8889 setup doctor
 ```
@@ -87,6 +89,7 @@ runs do not overwrite each other.
 ```bash
 uv run hypernote                   # live workspace dashboard and hints
 uv run hypernote setup doctor            # check for existing server
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &  # only if the API is unreachable and quiet headless setup is desired
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break
@@ -108,6 +111,7 @@ user requested; the `tmp/` path below is only for disposable smoke tests:
 ```bash
 uv run hypernote setup doctor
 # only if the Hypernote API is unreachable and you do not want setup to open Lab:
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break

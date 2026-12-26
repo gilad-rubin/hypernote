@@ -115,9 +115,9 @@ cell has error output.
 ## Brief Mode
 
 Use `--brief` when an agent needs the result of the command without extra
-context. Brief mode preserves cell `output_preview` values, but omits hints,
-snapshot tokens, full notebook cell lists, raw output payloads, and per-code-cell
-batch chatter. Use the normal command shape, `--full-output`, or
+context. Brief `ix`, `exec`, and `cat` preserve cell `output_preview` values, and
+brief `status` returns notebook counts without the cell list. Brief mode omits
+hints, snapshot tokens, raw output payloads, and per-code-cell batch chatter. Use the normal command shape, `--full-output`, or
 `cat --output CELL_ID --brief --full-output` when the preview is too small.
 Focused `cat --output CELL_ID --brief` preserves output line breaks in the JSON
 `text` field. Brief `ix`/`exec` output previews are compact one-line summaries.
@@ -167,7 +167,7 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
   - opens a browser tab by default; use `--no-browser` to keep the same server without opening a tab
   - uses Jupyter's temporary real-time collaboration journal; the `.ipynb` remains the durable notebook artifact
 - agent automation that does not want an automatic Lab tab should redirect
-  long-running server output, for example
+  long-running server output (run `mkdir -p tmp` first), for example
   `uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &`,
   and surface only the URL or the relevant startup failure. If the user wants
   the browser opened during setup, omit `--no-browser`.
@@ -180,6 +180,7 @@ Minimal headless smoke test:
 ```bash
 uv run hypernote setup doctor
 # only if the Hypernote API is unreachable and quiet headless setup is desired:
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break

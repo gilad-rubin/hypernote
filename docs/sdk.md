@@ -12,6 +12,10 @@ import hypernote
 nb = hypernote.connect("path/to/notebook.ipynb")
 ```
 
+`connect` uses the server at `server=`, else `HYPERNOTE_SERVER`, else
+`http://127.0.0.1:8888`, and the token in `token=`, else `HYPERNOTE_TOKEN`. Unlike
+the CLI, it does not discover the token that `setup serve` generated.
+
 Use the notebook path your workflow needs. Temporary `tmp/*.ipynb` paths are
 useful for examples and tests, but they are not required.
 

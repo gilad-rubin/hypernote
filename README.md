@@ -6,63 +6,104 @@
 - **Ephemeral control plane** - Jupyter owns durable `.ipynb` contents and outputs; Hypernote owns in-memory runtimes, jobs, and attribution.
 - **Temporary collaboration journal** - `setup serve` keeps Jupyter RTC updates in server-local temp storage, not repo-root databases.
 
-## What it ships
-
-- notebook-first SDK in `src/hypernote/sdk.py`
-- agent-first CLI in `src/hypernote/cli/main.py`
-- Jupyter server extension for execution and runtime control
-- subshell-routed execute, interrupt, and restart so JupyterLab stays usable while Hypernote is running cells
-- notebook-scoped runtime lifecycle: one kernel per notebook, recovery, stop, and collection of kernels idle for an hour
-- job polling and `input()` round-trips for agent automation without requiring an open Lab tab
-- live-server and browser regression coverage for shared-document behavior
-
 ## Quick start
 
+Run these commands in your own project, the one whose code and packages the
+notebooks should use. It needs Python 3.11 through 3.13 and a `pyproject.toml`;
+`uv init --python 3.13` makes one.
+
+Install Hypernote as a development dependency:
+
 ```bash
-uv sync
-uv run hypernote setup doctor
-# If no Hypernote API is reachable, start the server from this repo.
-# Omit --no-browser when you want setup to open JupyterLab immediately.
+uv add hypernote --dev
+```
+
+This also installs what Hypernote runs on: JupyterLab, shared-document support,
+and server-side notebook execution.
+
+Start the server in the background and wait until it answers:
+
+```bash
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break
   sleep 0.5
 done
 uv run hypernote setup doctor
-notebook_path="tmp/demo-$(date +%Y%m%d-%H%M%S).ipynb"
-uv run hypernote create "$notebook_path" --empty --brief
-uv run hypernote ix "$notebook_path" -s 'value = 20 + 22; print(value)' --brief
-uv run hypernote status "$notebook_path" --brief
 ```
 
-Use the notebook path you actually want. The `tmp/demo-...` path above is only a
-disposable example that avoids overwriting an existing notebook.
-`--brief` keeps the cell's `output_preview` while omitting hints, snapshot
-tokens, and bulky raw output payloads.
+The last command reports a usable server:
 
-For another repo's environment, install Hypernote there (`uv add hypernote --dev`) and run
-`setup doctor` / `setup serve` from that repo so kernels and notebook paths line up.
+```json
+{
+  "server": "http://127.0.0.1:8888",
+  "hypernote_api": "ok",
+  "jupyter_server_nbmodel": "ok",
+  "jupyter_server_ydoc": "ok",
+  "jobs_endpoint": true,
+  "jupyterlab": "ok",
+  "jupyter_collaboration": "missing",
+  "jupyter_docprovider": "missing",
+  "default_kernel": "python"
+}
+```
 
-## Install
+The two `missing` lines do not stop you from running notebooks from the CLI or SDK.
 
-The default install includes the JupyterLab integration stack Hypernote needs:
-JupyterLab, shared-document support, server-side notebook execution, and the
-Hypernote server extension.
-
-Hypernote supports Python 3.11 through 3.13. `setup serve` is intentionally
-local-only: it accepts loopback hosts such as `127.0.0.1`, `localhost`, and
-`::1`, and rejects LAN or public bind addresses. Jupyter generates a local
-authentication token; subsequent Hypernote CLI commands discover it
-automatically when `--server` points at that server.
-
-Use `hypernote[dev]` only for local development and CI tooling.
-
-Examples:
+Create a notebook, run a cell in it, and read its state:
 
 ```bash
-uv sync
-uv sync --extra dev
+uv run hypernote create tmp/demo.ipynb --empty --brief
+uv run hypernote ix tmp/demo.ipynb -s 'value = 20 + 22; print(value)' --brief
+uv run hypernote status tmp/demo.ipynb --brief
 ```
+
+Each command prints one line of JSON. `ix` inserts the cell, runs it, and returns
+its output. Formatted for reading, with ids that will differ in your run:
+
+```json
+{
+  "command": "ix",
+  "path": "tmp/demo.ipynb",
+  "status": "succeeded",
+  "job_id": "02f251dab2eb",
+  "cell_ids": ["1b694672a32d"],
+  "cells": [
+    {
+      "id": "1b694672a32d",
+      "type": "code",
+      "execution_count": 1,
+      "output_count": 1,
+      "has_error_output": false,
+      "output_preview": "42"
+    }
+  ]
+}
+```
+
+`status` then reports `"executed_cells":1` and `"failed_cells":0`. The notebook is a
+normal `.ipynb` file at `tmp/demo.ipynb`; use any path in your project instead.
+
+- If `setup doctor` already reports `"hypernote_api": "ok"` before you start,
+  a server is running and you can skip `setup serve`.
+- If the server does not start, the reason is in `tmp/hypernote-serve.log`.
+- To open JupyterLab in your browser, leave out `--no-browser`.
+- With `ix`, `--brief` keeps each cell's `output_preview` and leaves out hints, snapshot
+  tokens, and raw output payloads.
+
+`setup serve` is local-only: it accepts loopback hosts such as `127.0.0.1`,
+`localhost`, and `::1`, and rejects LAN or public bind addresses. Jupyter
+generates an authentication token, and later Hypernote CLI commands find it when
+`--server` points at that server.
+
+## What you get
+
+- a notebook-first Python SDK and an agent-first CLI over it
+- a Jupyter server extension for execution and runtime control
+- a JupyterLab that stays usable while Hypernote runs cells
+- one kernel per notebook, stopped after an hour in which it ran nothing
+- job polling and `input()` round-trips without an open Lab tab
 
 ## Mental model
 
@@ -81,39 +122,14 @@ Hypernote owns:
 - actor attribution
 - SDK, CLI, and thin REST handlers
 
-## Contributor discipline
-
-- shared behavior should have one owner, usually the SDK for agent-facing observation rules
-- command and payload variants should preserve one contract unless a difference is explicit and documented
-- adapters should normalize valid upstream shape differences at the boundary
-- tests should cover invariants across variants, not only the main workflow
-
 ## Documentation
 
-Operator docs:
-
-- [Getting Started](docs/getting-started.md)
-- [CLI Reference](docs/cli.md)
-- [SDK Reference](docs/sdk.md)
-
-Contributor and advanced behavior docs:
-
-- [Agent Contributor Guide](dev/agent-contributor.md)
-- [Runtime Model](docs/runtime-model.md)
-- [Browser Regression Spec](docs/browser-regression-spec.md)
+- [Getting Started](https://github.com/gilad-rubin/hypernote/blob/master/docs/getting-started.md)
+- [CLI Reference](https://github.com/gilad-rubin/hypernote/blob/master/docs/cli.md)
+- [SDK Reference](https://github.com/gilad-rubin/hypernote/blob/master/docs/sdk.md)
+- [Runtime Model](https://github.com/gilad-rubin/hypernote/blob/master/docs/runtime-model.md)
 
 Agents that only need to create, run, recover, or open notebooks can stop after
-the operator docs.
+the first three pages.
 
-## Verification
-
-For local development and CI, install the dev tier first:
-
-```bash
-uv sync --extra dev
-```
-
-```bash
-uv run ruff check src/hypernote tests
-uv run python -m pytest -q
-```
+To change Hypernote itself, see [Contributing](https://github.com/gilad-rubin/hypernote/blob/master/CONTRIBUTING.md).
