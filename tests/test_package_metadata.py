@@ -6,6 +6,8 @@ import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
+import yaml
+
 import hypernote
 
 
@@ -32,3 +34,19 @@ def test_default_install_includes_jupyterlab_integration_stack() -> None:
 
 def test_runtime_version_matches_installed_package_metadata() -> None:
     assert hypernote.__version__ == version("hypernote")
+
+
+def test_workflow_jobs_pin_their_runner_image() -> None:
+    jobs = {
+        f"{path.name}:{name}": job
+        for path in Path(".github/workflows").glob("*.y*ml")
+        for name, job in yaml.safe_load(path.read_text())["jobs"].items()
+    }
+    floating = [
+        name
+        for name, job in jobs.items()
+        if "-latest" in str([job.get("runs-on"), job.get("strategy")])
+    ]
+
+    assert jobs
+    assert floating == []
