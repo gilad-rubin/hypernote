@@ -58,8 +58,9 @@ def keep_documents_in_use(execution_stack: Any, websocket_server: Any, kernel_ma
 
     execution_stack.put = put_and_track
     websocket_server.delete_room = delete_unused_room
-    if not hasattr(YDocWebSocketHandler._clean_room, "__wrapped__"):
-        YDocWebSocketHandler._clean_room = _retry_while_in_use(YDocWebSocketHandler._clean_room)
+    handler_class: Any = YDocWebSocketHandler
+    if not hasattr(handler_class._clean_room, "__wrapped__"):
+        handler_class._clean_room = _retry_while_in_use(handler_class._clean_room)
 
 
 def _retry_while_in_use(
