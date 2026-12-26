@@ -7,6 +7,7 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import nbformat
 import pytest
 from jupyter_ydoc import YNotebook
 from pycrdt import Array, Doc, Map
@@ -324,3 +325,73 @@ async def test_create_refuses_a_notebook_that_repeats_a_cell_id(monkeypatch):
 
     with pytest.raises(ValueError, match="'a' already exists"):
         await accessor.create_notebook("new.ipynb", model)
+
+
+NON_CODE_TYPES = ["markdown", "raw"]
+
+
+def _text_cell(cell_id: str, cell_type: str) -> dict:
+    return {"id": cell_id, "cell_type": cell_type, "metadata": {}, "source": f"text of {cell_id}"}
+
+
+def _with_code_fields(cell: dict) -> dict:
+    return {**cell, "outputs": [], "execution_count": None}
+
+
+@pytest.mark.parametrize("cell_type", NON_CODE_TYPES)
+async def test_inserted_text_cell_has_no_code_cell_fields(monkeypatch, cell_type):
+    accessor, document = _open_notebook(monkeypatch, "code")
+
+    await accessor.insert_cell("demo.ipynb", _with_code_fields(_text_cell("text", cell_type)))
+
+    nbformat.validate(document.get())
+    assert [cell["id"] for cell in document.get()["cells"]] == ["code", "text"]
+
+
+@pytest.mark.parametrize("cell_type", NON_CODE_TYPES)
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda accessor: accessor.replace_cell_source("demo.ipynb", "text", "new"),
+        lambda accessor: accessor.move_cell("demo.ipynb", "text", before="code"),
+    ],
+    ids=["replace", "move"],
+)
+async def test_rewriting_a_text_cell_drops_code_cell_fields(monkeypatch, cell_type, edit):
+    accessor, document = _open_notebook(monkeypatch, "code")
+    document.append_cell(_with_code_fields(_text_cell("text", cell_type)))
+
+    await edit(accessor)
+
+    nbformat.validate(document.get())
+
+
+async def test_inserted_code_cell_keeps_its_outputs_and_gets_missing_fields(monkeypatch):
+    accessor, document = _open_notebook(monkeypatch, "code")
+    ran = {
+        **code_cell("ran", "1"),
+        "execution_count": 3,
+        "outputs": [{"output_type": "stream", "name": "stdout", "text": "kept"}],
+    }
+
+    await accessor.insert_cell("demo.ipynb", ran)
+    await accessor.insert_cell("demo.ipynb", _text_cell("bare", "code"))
+
+    nbformat.validate(document.get())
+    cells = {cell["id"]: cell for cell in document.get()["cells"]}
+    assert cells["ran"]["outputs"][0]["text"] == "kept"
+    assert cells["ran"]["execution_count"] == 3
+    assert cells["bare"]["outputs"] == []
+
+
+@pytest.mark.parametrize("cell_type", NON_CODE_TYPES)
+async def test_clear_outputs_refuses_a_text_cell_and_leaves_it_valid(monkeypatch, cell_type):
+    accessor, document = _open_notebook(monkeypatch, "code")
+    document.append_cell(_text_cell("text", cell_type))
+    before = document.get()
+
+    with pytest.raises(ValueError, match=f"'text' is a {cell_type} cell"):
+        await accessor.clear_outputs("demo.ipynb", "text")
+
+    assert document.get() == before
+    nbformat.validate(document.get())

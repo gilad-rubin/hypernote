@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import sys
 import tomllib
-from importlib.metadata import version
+from importlib.metadata import metadata, packages_distributions, version
 from pathlib import Path
 
 import yaml
@@ -50,3 +52,35 @@ def test_workflow_jobs_pin_their_runner_image() -> None:
 
     assert jobs
     assert floating == []
+
+
+def test_every_imported_package_is_a_declared_dependency() -> None:
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text())
+    declared = _dependency_names(pyproject["project"]["dependencies"])
+    distributions = packages_distributions()
+    undeclared = set()
+    for path in Path("src/hypernote").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                modules = [str(node.module)]
+            else:
+                continue
+            for package in {module.split(".")[0] for module in modules}:
+                if package == "hypernote" or package in sys.stdlib_module_names:
+                    continue
+                providers = {name.lower().replace("_", "-") for name in distributions[package]}
+                if not providers & declared:
+                    undeclared.add(package)
+
+    assert undeclared == set()
+
+
+def test_package_ships_its_types_and_its_license() -> None:
+    package = metadata("hypernote")
+
+    assert (Path(hypernote.__file__).parent / "py.typed").is_file()
+    assert package["License-Expression"] == "MIT"
+    assert package.get_all("License-File") == ["LICENSE"]
+    assert Path("LICENSE").read_text().startswith("MIT License")

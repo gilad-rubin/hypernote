@@ -1054,6 +1054,20 @@ def test_run_all_exits_nonzero_when_job_fails(runner, fake_notebooks, monkeypatc
     assert payload["job"]["status"] == "failed"
 
 
+@pytest.mark.parametrize("status", [JobStatus.FAILED, JobStatus.INTERRUPTED])
+def test_exec_hints_at_the_cell_that_ended_the_job(runner, fake_notebooks, monkeypatch, status):
+    monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.cells.insert_code("while True: pass", id="code-1")
+    nb.next_job_transitions.append([{"status": status}])
+
+    result = runner.invoke(cli, ["exec", "demo.ipynb", "code-1", "--json"])
+
+    assert result.exit_code == 1
+    hints = json.loads(result.output.strip().splitlines()[-1])["hints"]
+    assert "hypernote cat demo.ipynb --output code-1" in str(hints)
+
+
 def test_run_all_exits_zero_when_job_succeeds(runner, fake_notebooks, monkeypatch):
     monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
     nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))

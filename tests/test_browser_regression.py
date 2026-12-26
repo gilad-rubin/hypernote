@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import urllib.parse
 
@@ -18,6 +19,7 @@ from tests.helpers import (
     code_cell,
     collect_stream_text,
     create_notebook_sync,
+    notebook_model,
     streaming_cell_source,
     unique_notebook_path,
     unique_workspace,
@@ -244,10 +246,10 @@ def test_lab_interrupt_button_stops_subshell_routed_cell(page, live_server: Live
 
     # Job should transition out of "running" within a couple of seconds.
     _wait_for_condition(
-        lambda: _job_status(job) in {"failed", "succeeded"},
+        lambda: _job_status(job) in {"interrupted", "failed", "succeeded"},
         timeout=5,
     )
-    assert _job_status(job) == "failed", "interrupt did not raise an error in the cell"
+    assert _job_status(job) == "interrupted", "interrupt did not stop the cell"
 
     # Cell content should reflect KeyboardInterrupt.
     deadline = time.monotonic() + 10
@@ -257,7 +259,7 @@ def test_lab_interrupt_button_stops_subshell_routed_cell(page, live_server: Live
         time.sleep(0.2)
     else:
         raise AssertionError(
-            "cell did not show KeyboardInterrupt after job entered 'failed'"
+            "cell did not show KeyboardInterrupt after job entered 'interrupted'"
         )
 
 
@@ -304,6 +306,39 @@ def test_lab_interrupt_button_stops_a_persons_cell_after_hypernote_ran(
 
     _wait_for_condition(lambda: "KeyboardInterrupt" in _cell_text(cell), timeout=5)
     assert nb.cells["cell-a"].run().wait(timeout=15).status.value == "succeeded"
+
+
+def test_open_tab_on_a_notebook_older_than_cell_ids_follows_hypernote(
+    page, live_server: LiveServer
+):
+    notebook_path = unique_notebook_path("hypernote-browser-old-format")
+    model = notebook_model(
+        code_cell("", "print('first', 6 * 7)"), code_cell("", "print('second', 6 * 8)")
+    )["content"]
+    for cell in model["cells"]:
+        del cell["id"]
+    model["nbformat_minor"] = 4
+    (live_server.root_dir / notebook_path).write_text(json.dumps(model))
+    page.goto(
+        build_lab_url(
+            live_server.base_url, notebook_path, unique_workspace("old-format"), live_server.token
+        ),
+        wait_until="domcontentloaded",
+    )
+    page.wait_for_selector(".jp-Notebook", state="visible", timeout=30000)
+    first = _wait_for_cell(page, "print('first'")
+    second = _wait_for_cell(page, "print('second'")
+    nb = hypernote.connect(notebook_path, server=live_server.base_url, token=live_server.token)
+
+    first_id, _ = [cell.id for cell in nb.status().cells]
+    assert nb.run(first_id).wait(timeout=30).status.value == "succeeded"
+    _wait_for_condition(lambda: "first 42" in _cell_text(first), timeout=10)
+
+    second.locator(".cm-content").click()
+    page.keyboard.press("Control+Enter")
+    _wait_for_condition(lambda: "second 48" in _cell_text(second), timeout=20)
+    assert "second 48" in collect_stream_text(nb.status(full=True).cells[1].outputs)
+    assert page.locator(".jp-Notebook .jp-CodeCell").count() == 2
 
 
 def test_lab_restart_button_lets_subsequent_cells_run(page, live_server: LiveServer):

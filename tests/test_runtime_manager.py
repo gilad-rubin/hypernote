@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 import pytest
 from tornado import web
 
@@ -16,6 +20,10 @@ from hypernote.runtime_manager import (
 class MockKernelManager:
     def __init__(self):
         self._alive: set[str] = set()
+        self.kernels: dict[str, SimpleNamespace] = {}
+
+    def get_kernel(self, kernel_id: str) -> SimpleNamespace:
+        return self.kernels.setdefault(kernel_id, SimpleNamespace())
 
     def __contains__(self, kernel_id: str) -> bool:
         return kernel_id in self._alive
@@ -186,3 +194,155 @@ async def test_stop_runtime_evicts_notebook_via_callback(
 
     assert evicted == ["nb-1.ipynb"]
     assert manager.get_room_for_notebook("nb-1.ipynb") is None
+
+
+class SlowSessionManager(MockSessionManager):
+    async def create_session(self, **kwargs):
+        await asyncio.sleep(0.02)
+        return await super().create_session(**kwargs)
+
+    async def get_session(self, **kwargs):
+        await asyncio.sleep(0)
+        return await super().get_session(**kwargs)
+
+    async def delete_session(self, session_id):
+        await asyncio.sleep(0.02)
+        await super().delete_session(session_id)
+
+
+@pytest.fixture
+def slow_manager(kernel_manager):
+    return RuntimeManager(SlowSessionManager(kernel_manager), kernel_manager)
+
+
+async def _during(first, second):
+    started = asyncio.ensure_future(first)
+    await asyncio.sleep(0.01)
+    return await second, await started
+
+
+async def test_simultaneous_first_runs_share_one_kernel(slow_manager, kernel_manager):
+    rooms = await asyncio.gather(
+        slow_manager.ensure_room("nb-1.ipynb"),
+        slow_manager.open_runtime("nb-1.ipynb", "client-a"),
+        slow_manager.ensure_room("nb-1.ipynb"),
+    )
+
+    assert {room.room_id for room in rooms} == {rooms[0].room_id}
+    assert slow_manager.get_room_for_notebook("nb-1.ipynb") is rooms[0]
+    assert len(kernel_manager._alive) == 1
+
+
+async def test_notebooks_start_their_kernels_at_the_same_time(slow_manager, kernel_manager):
+    starting = asyncio.ensure_future(slow_manager.ensure_room("nb-1.ipynb"))
+    await asyncio.sleep(0.01)
+    other = asyncio.ensure_future(slow_manager.ensure_room("nb-2.ipynb"))
+    await asyncio.sleep(0.005)
+
+    assert (await slow_manager.get_runtime_status("nb-2.ipynb"))["state"] == "starting"
+    await asyncio.gather(starting, other)
+    assert len(kernel_manager._alive) == 2
+
+
+async def test_reading_the_status_leaves_a_starting_runtime_alone(slow_manager):
+    status, room = await _during(
+        slow_manager.ensure_room("nb-1.ipynb"), slow_manager.get_runtime_status("nb-1.ipynb")
+    )
+
+    assert status["state"] == "starting"
+    assert room.state == RuntimeState.LIVE_DETACHED
+
+
+async def test_reading_the_status_does_not_replace_a_runtime_being_adopted(
+    slow_manager, kernel_manager
+):
+    await slow_manager._session_manager.create_session(path="nb-1.ipynb")
+
+    room, status = await asyncio.gather(
+        slow_manager.ensure_room("nb-1.ipynb"), slow_manager.get_runtime_status("nb-1.ipynb")
+    )
+
+    assert status["room_id"] == room.room_id
+    assert slow_manager.get_room_for_notebook("nb-1.ipynb") is room
+
+
+async def test_stopping_a_starting_runtime_leaves_no_kernel(slow_manager, kernel_manager):
+    starting = asyncio.ensure_future(slow_manager.ensure_room("nb-1.ipynb"))
+    await asyncio.sleep(0.01)
+    room = slow_manager.get_room_for_notebook("nb-1.ipynb")
+
+    await asyncio.gather(slow_manager.stop_runtime(room.room_id), starting)
+
+    assert kernel_manager._alive == set()
+    assert slow_manager.get_room_for_notebook("nb-1.ipynb") is None
+
+
+async def test_a_run_during_a_stop_gets_a_working_runtime(slow_manager, kernel_manager):
+    stopping = await slow_manager.ensure_room("nb-1.ipynb")
+
+    room, _ = await _during(
+        slow_manager.stop_runtime(stopping.room_id), slow_manager.ensure_room("nb-1.ipynb")
+    )
+
+    assert slow_manager.get_room_for_notebook("nb-1.ipynb") is room
+    assert kernel_manager._alive == {room.kernel_id}
+
+
+async def test_a_failed_start_does_not_block_the_next_one(slow_manager, monkeypatch):
+    create_session = slow_manager._session_manager.create_session
+    attempts = []
+
+    async def fail_once(**kwargs):
+        attempts.append(kwargs["path"])
+        if len(attempts) == 1:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("no such kernel")
+        return await create_session(**kwargs)
+
+    monkeypatch.setattr(slow_manager._session_manager, "create_session", fail_once)
+
+    failed, room = await asyncio.gather(
+        slow_manager.ensure_room("nb-1.ipynb"),
+        slow_manager.ensure_room("nb-1.ipynb"),
+        return_exceptions=True,
+    )
+
+    assert isinstance(failed, RuntimeError)
+    assert room.state == RuntimeState.LIVE_DETACHED
+
+
+@pytest.mark.parametrize("opened_by", ["run", "sdk-ensure"])
+async def test_gc_stops_an_idle_runtime_however_it_was_opened(manager, kernel_manager, opened_by):
+    if opened_by == "run":
+        room = await manager.ensure_room("nb-1.ipynb")
+    else:
+        room = await manager.open_runtime("nb-1.ipynb", "python-sdk")
+    room.last_activity -= 20
+
+    assert await manager.gc_sweep() == [room.room_id]
+    assert kernel_manager._alive == set()
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        {"execution_state": "busy", "last_activity": timedelta(seconds=20)},
+        {"execution_state": "idle", "last_activity": timedelta(seconds=1)},
+    ],
+    ids=["running-a-persons-cell", "used-by-a-person-just-now"],
+)
+async def test_gc_keeps_a_kernel_someone_else_is_using(manager, kernel_manager, kernel):
+    room = await manager.open_runtime("nb-1.ipynb", "python-sdk")
+    room.last_activity -= 20
+    kernel_manager.kernels[room.kernel_id] = SimpleNamespace(
+        execution_state=kernel["execution_state"],
+        last_activity=datetime.now(timezone.utc) - kernel["last_activity"],
+    )
+
+    assert await manager.gc_sweep() == []
+
+
+async def test_gc_keeps_a_runtime_the_sdk_opened_recently(manager):
+    await manager.open_runtime("nb-1.ipynb", "python-sdk")
+
+    assert await manager.gc_sweep() == []
