@@ -439,15 +439,30 @@ async def test_stop_ends_a_persons_cell_on_a_kernel_hypernote_used(
     assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
 
 
-async def test_stop_never_reaches_a_run_sent_after_it(hypernote_api, jupyter_api):
-    _, notebook = await _notebook_with(jupyter_api, "hypernote-stop-then-run", quick="print(1)")
-    warm_up = await _execute(hypernote_api, notebook, "quick")
-    assert await _final_status(hypernote_api, warm_up, timeout=30) == "succeeded"
+SLOW_TO_INTERRUPT = """
+import threading, time
+_enumerate = threading.enumerate
+def _enumerate_late():
+    time.sleep(1)
+    return _enumerate()
+threading.enumerate = _enumerate_late
+"""
 
-    for _ in range(25):
-        (await hypernote_api.post(f"{notebook}/interrupt", json={})).raise_for_status()
-        following = await _execute(hypernote_api, notebook, "quick")
-        assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
+
+async def test_stop_never_reaches_a_run_sent_after_it(hypernote_api, jupyter_api):
+    _, notebook = await _notebook_with(
+        jupyter_api,
+        "hypernote-stop-then-run",
+        setup=SLOW_TO_INTERRUPT,
+        loop="import time\nfor _ in range(40): time.sleep(0.05)",
+    )
+    setup = await _execute(hypernote_api, notebook, "setup")
+    assert await _final_status(hypernote_api, setup, timeout=30) == "succeeded"
+
+    (await hypernote_api.post(f"{notebook}/interrupt", json={})).raise_for_status()
+    following = await _execute(hypernote_api, notebook, "loop")
+
+    assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
 
 
 @pytest.mark.parametrize(
