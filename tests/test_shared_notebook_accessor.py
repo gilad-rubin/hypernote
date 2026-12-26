@@ -269,7 +269,7 @@ async def test_move_keeps_every_cell_when_the_format_hides_cell_ids(monkeypatch)
 @pytest.mark.parametrize(
     ("cell_id", "position", "expected"),
     [
-        ("a", {"after": "c"}, "bcda"),
+        ("a", {"after": "c"}, "bcad"),
         ("a", {"before": "c"}, "bacd"),
         ("d", {"after": "a"}, "adbc"),
         ("d", {"before": "a"}, "dabc"),

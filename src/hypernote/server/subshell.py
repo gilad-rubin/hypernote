@@ -11,23 +11,27 @@ thread on the kernel side; an `execute_request` whose header includes
 `subshell_id` runs there instead of the main shell, leaving the main shell
 free to answer `kernel_info_request`, `comm_info_request`, etc. immediately.
 
-This module provides four operations against a `jupyter_client`
+This module provides these operations against a `jupyter_client`
 `AsyncKernelClient`:
 
 * `ensure_subshell(client)` — sends `create_subshell_request` on the kernel's
   control channel and caches the returned `subshell_id` on the client. The
   control channel is unblocked by an in-flight `execute_request`, so this
-  works even mid-run.
+  works even mid-run. It also creates a second subshell that only carries
+  interrupts, so a busy main shell cannot delay them.
+* `interrupt_subshell(client, subshell_id)` — stops the cell running in the
+  subshell, and does nothing when the subshell is idle.
 * `install_subshell_routing(client)` — replaces `client.execute` with a
   variant that injects `header["subshell_id"]` into outgoing
   `execute_request` messages. nbmodel's `_async_execute_interactive` calls
   `self.execute(...)` internally, so it picks up the routing transparently.
-* `reset_subshell_state(client)` — clears the cached subshell id so the next
+* `reset_subshell_state(client)` — clears the cached subshell ids so the next
   `ensure_subshell` requests a fresh one. Required after kernel restart,
   because the old subshell does not survive the new kernel process.
-* `register_restart_hook(kernel_manager, kernel_id, client)` — installs a
-  Jupyter kernel-restart callback that calls `reset_subshell_state` so an
-  autorestart does not leave a stale subshell id wired into the client.
+* `register_restart_hook(kernel_manager, kernel_id, client, execution_stack)` —
+  installs a Jupyter kernel-restart callback that calls
+  `cleanup_after_restart`, so an autorestart leaves neither a stale subshell id
+  nor an nbmodel worker waiting on the dead kernel.
 
 Why monkey-patch instead of subclass? nbmodel constructs the kernel client
 via `km.client()` from the per-kernel `KernelManager`, outside Hypernote's
@@ -52,6 +56,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _SUBSHELL_ID_ATTR = "_hypernote_subshell_id"
+_INTERRUPT_SUBSHELL_ID_ATTR = "_hypernote_interrupt_subshell_id"
 _ROUTING_ATTR = "_hypernote_routing_installed"
 _RESTART_HOOK_ATTR = "_hypernote_restart_hook_installed"
 _ORIGINAL_EXECUTE_ATTR = "_hypernote_original_execute"
@@ -97,6 +102,14 @@ async def ensure_subshell(client: Any) -> str | None:
     if cached is not None:
         return cached
 
+    subshell_id = await _create_subshell(client)
+    if subshell_id is not None:
+        client._hypernote_subshell_id = subshell_id  # noqa: SLF001 - intentional patch attr
+        client._hypernote_interrupt_subshell_id = await _create_subshell(client)  # noqa: SLF001
+    return subshell_id
+
+
+async def _create_subshell(client: Any) -> str | None:
     request = client.session.msg("create_subshell_request", {})
     request_id = request["header"]["msg_id"]
     client.control_channel.send(request)
@@ -132,7 +145,6 @@ async def ensure_subshell(client: Any) -> str | None:
             )
             return None
         subshell_id = content["subshell_id"]
-        client._hypernote_subshell_id = subshell_id  # noqa: SLF001 - intentional patch attr
         logger.info("subshell created: %s", subshell_id)
         return subshell_id
 
@@ -198,8 +210,9 @@ def reset_subshell_state(client: Any) -> None:
     Routing remains installed; the next `ensure_subshell` call will request a
     new subshell against the new kernel.
     """
-    if hasattr(client, _SUBSHELL_ID_ATTR):
-        delattr(client, _SUBSHELL_ID_ATTR)
+    for attr in (_SUBSHELL_ID_ATTR, _INTERRUPT_SUBSHELL_ID_ATTR):
+        if hasattr(client, attr):
+            delattr(client, attr)
 
 
 def has_subshell(client: Any) -> bool:
@@ -207,96 +220,73 @@ def has_subshell(client: Any) -> bool:
     return getattr(client, _SUBSHELL_ID_ATTR, None) is not None
 
 
+_INTERRUPT_SNIPPET = """\
+def _hypernote_interrupt(thread_name):
+    import asyncio, ctypes, inspect, sys, threading, time
+    from IPython import get_ipython
+
+    shell = get_ipython()
+    user_code = shell.run_code.__code__
+    cell_code = shell.run_cell_async.__code__
+    dispatch_code = shell.kernel.dispatch_shell.__code__
+    thread = next((t for t in threading.enumerate() if t.name == thread_name), None)
+    while thread is not None:
+        stack = set()
+        frame = sys._current_frames().get(thread.ident)
+        while frame is not None:
+            stack.add(frame.f_code)
+            frame = frame.f_back
+        if user_code in stack:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt)
+            )
+            return
+        loop = thread.io_loop.asyncio_loop
+        cells = [
+            task
+            for task in asyncio.all_tasks(loop)
+            if getattr(task.get_coro(), "cr_code", None) is cell_code
+        ]
+        if any(inspect.getcoroutinestate(t.get_coro()) == inspect.CORO_SUSPENDED for t in cells):
+            for task in cells:
+                loop.call_soon_threadsafe(task.cancel)
+            return
+        if not cells and dispatch_code not in stack:
+            return
+        time.sleep(0.01)
+"""
+
+
 def interrupt_subshell(client: Any, subshell_id: str) -> str:
-    """Raise KeyboardInterrupt in the subshell's thread.
+    """Stop the cell running in ``subshell_id``; do nothing when it is idle.
 
-    Returns the `msg_id` of the main-shell snippet so callers can wait for
-    its `execute_reply` if they need to confirm the interrupt actually
-    landed. Returning the id (rather than `None`) lets callers distinguish
-    "send raised" from "send succeeded but reply unknown".
-
-    Background: ipykernel 7.2's `interrupt_request` ignores `subshell_id` and
-    just calls `os.kill(pid, SIGINT)`, which only interrupts the kernel's main
-    thread. Subshells run in their own threads with their own asyncio loops,
-    so a process-wide SIGINT does not affect them. JEP 91 specifies
-    per-subshell interrupt as a future direction; until ipykernel implements
-    it, we do this ourselves.
-
-    The trick: while a subshell is busy executing user code, the kernel's
-    main shell is idle. We send a small Python snippet on the main shell that
-    looks up the subshell's thread by name (`subshell-<id>`) and calls
-    `ctypes.pythonapi.PyThreadState_SetAsyncExc(thread_id, KeyboardInterrupt)`.
-    CPython raises that exception in the target thread at the next bytecode
-    boundary, terminating the running cell.
-
-    `PyThreadState_SetAsyncExc` is documented as "use with care" — it can
-    leave C-extension state inconsistent if the target thread is mid-call
-    into a C extension. For pure-Python and most numpy/pandas cells the
-    interrupt fires within a bytecode boundary; cells currently inside a
-    long blocking C call without a Python yield point (e.g. a `requests`
-    call with no timeout, a synchronous DB query) only get interrupted
-    once control returns to Python. Production-grade kernel hardening
-    would want an upstream ipykernel fix that signals subshells natively.
-
-    The snippet is fire-and-forget — we send it on the main shell and do
-    not wait for an execute_reply. If the main shell is currently busy
-    (e.g. a human ran a Lab cell concurrently), the snippet queues behind
-    that work and the interrupt fires once it lands. In Hypernote's normal
-    flow Hypernote routes everything to the subshell, so the main shell is
-    idle and latency is sub-second.
-
-    The snippet is sent as an ordinary `execute_request` on the main shell
-    (no `subshell_id`), bypassing the routing patch installed by
-    `install_subshell_routing` by building the message and sending via the
-    shell channel directly. ``subshell_id`` is interpolated via ``repr`` so
-    a malformed value cannot escape the string literal as Python code.
+    Returns the ``msg_id`` of the kernel-side snippet that raises the interrupt.
     """
-    target_name_literal = repr(f"subshell-{subshell_id}")
-    # Belt-and-suspenders: if the subshell thread cannot be found (stale
-    # cached id, race with restart) or PyThreadState_SetAsyncExc reports
-    # failure (return value != 1), fall back to a process-wide SIGINT in
-    # the snippet itself. SIGINT will interrupt whatever Python code is
-    # running on the main thread (which is just this snippet), so the
-    # only side effect is the snippet itself exiting with
-    # KeyboardInterrupt — and the cell on the subshell either already
-    # received its KeyboardInterrupt or, in the fallback case, will
-    # receive it via the SIGINT path that ipykernel applies to all
-    # threads at safe Python boundaries.
-    snippet = (
-        "import ctypes as _ctypes\n"
-        "import os as _os\n"
-        "import signal as _signal\n"
-        "import threading as _threading\n"
-        f"_target_name = {target_name_literal}\n"
-        "_target = next(\n"
-        "    (_t for _t in _threading.enumerate() if _t.name == _target_name),\n"
-        "    None,\n"
-        ")\n"
-        "_handled = False\n"
-        "if _target is not None:\n"
-        "    _rv = _ctypes.pythonapi.PyThreadState_SetAsyncExc(\n"
-        "        _ctypes.c_ulong(_target.ident),\n"
-        "        _ctypes.py_object(KeyboardInterrupt),\n"
-        "    )\n"
-        "    _handled = _rv == 1\n"
-        "if not _handled:\n"
-        "    _os.kill(_os.getpid(), _signal.SIGINT)\n"
-    )
     content = {
-        "code": snippet,
+        "code": (
+            f"{_INTERRUPT_SNIPPET}\n"
+            f"_hypernote_interrupt({f'subshell-{subshell_id}'!r})\n"
+            "del _hypernote_interrupt\n"
+        ),
         "silent": True,
         "store_history": False,
         "user_expressions": {},
         "allow_stdin": False,
         "stop_on_error": True,
     }
-    msg = client.session.msg("execute_request", content)  # main shell, no subshell_id
+    header = client.session.msg_header("execute_request")
+    interrupt_subshell_id = getattr(client, _INTERRUPT_SUBSHELL_ID_ATTR, None)
+    if interrupt_subshell_id is not None:
+        header["subshell_id"] = interrupt_subshell_id
+    msg = client.session.msg("execute_request", content, header=header)
     client.shell_channel.send(msg)
     return msg["header"]["msg_id"]
 
 
-def register_restart_hook(kernel_manager: Any, kernel_id: str, client: Any) -> None:
-    """Register an autorestarter callback that resets Hypernote subshell state.
+def register_restart_hook(
+    kernel_manager: Any, kernel_id: str, client: Any, execution_stack: Any
+) -> None:
+    """Register an autorestarter callback that evicts the dead kernel's state.
 
     Idempotent per (client, kernel_id) — installs at most once.
 
@@ -324,18 +314,18 @@ def register_restart_hook(kernel_manager: Any, kernel_id: str, client: Any) -> N
         return
 
     def on_restart() -> None:
-        logger.info("kernel %s autorestarted; resetting Hypernote subshell state", kernel_id)
-        reset_subshell_state(client)
+        logger.info("kernel %s died; evicting its Hypernote/nbmodel state", kernel_id)
+        cleanup_after_restart(execution_stack, kernel_id)
 
     add_callback(kernel_id, on_restart)
     client._hypernote_restart_hook_installed = True  # noqa: SLF001 - intentional patch attr
 
 
 def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
-    """Tear down nbmodel and Hypernote state for a kernel that was just restarted.
+    """Tear down nbmodel and Hypernote state for a kernel process that is gone.
 
-    Called from the explicit-restart route override after the kernel process
-    has been killed and a new one started under the same `kernel_id`.
+    Called from the explicit-restart route override, from the autorestarter
+    callback, and when a job finds that its kernel died or was removed.
 
     nbmodel keeps a kernel client and an asyncio worker task per kernel_id.
     After restart the old client's ZMQ channels point to the dead process and

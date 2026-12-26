@@ -72,14 +72,16 @@ the full mechanism.
 Native JupyterLab toolbar/keyboard actions are wired transparently:
 
 - **Stop / interrupt** — Hypernote's extension overrides
-  `POST /api/kernels/{id}/interrupt`. When a Hypernote runtime owns the
-  kernel, the override raises `KeyboardInterrupt` in the subshell thread
-  via `PyThreadState_SetAsyncExc`. For non-Hypernote kernels it falls
-  back to the default `KernelManager.interrupt_kernel` (process SIGINT).
+  `POST /api/kernels/{id}/interrupt`. Stop ends every cell running on the
+  kernel: a person's cell on the main shell and a Hypernote cell in its
+  subshell. `hypernote interrupt` does the same.
 - **Restart** — Hypernote's extension overrides
   `POST /api/kernels/{id}/restart`. After the kernel process restarts the
   override evicts nbmodel's stale kernel client + worker and clears the
   cached subshell id. The next execute rebuilds against the fresh kernel.
+- **Crash or shutdown** — the running job ends as `failed`, its cell gets a
+  `KernelDied` error output, and the next queued job runs on the restarted
+  kernel. Variables from before the crash are gone.
 - **Run cell from Lab** — Lab's `notebook:run-cell` posts an ordinary
   `execute_request` on the kernel's main shell (no `subshell_id`), which
   is the unblocked side. It runs concurrently with whatever Hypernote is

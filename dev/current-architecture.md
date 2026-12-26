@@ -45,6 +45,12 @@ Jupyter shared document + kernel/session primitives
   finish, and extension shutdown drains them before runtime cleanup
 - interrupt and stdin require an existing live runtime; control operations do
   not create replacement kernels
+- a job ends when its kernel does: a crash, a restart or a shutdown fails the
+  running job, writes a `KernelDied` error output to its cell and releases the
+  notebook's queue
+- a cell id names one cell: inserts and new notebooks that repeat an id are
+  refused with HTTP 409
+- an edit resolves every cell it names before it changes the document
 
 ## Bounded observation path
 
@@ -89,18 +95,44 @@ is still executing.
 ipykernel 7.2's `interrupt_request` ignores the JEP 91 `subshell_id` and
 sends process-wide SIGINT, which only reaches the kernel's main thread —
 not the subshell. Hypernote's extension overrides the
-`POST /api/kernels/{id}/interrupt` route. When a Hypernote runtime owns
-the kernel, the override sends a small Python snippet on the main shell
-that uses `ctypes.pythonapi.PyThreadState_SetAsyncExc` to raise
-`KeyboardInterrupt` in the subshell thread (looked up by the
-`subshell-<id>` thread name). For non-Hypernote kernels the override
-falls through to the default SIGINT path.
+`POST /api/kernels/{id}/interrupt` route, and Hypernote's own notebook
+interrupt endpoint takes the same path, `ExecutionOrchestrator.interrupt_kernel`.
+It always does both halves, so it never has to guess who is running:
+
+1. The normal kernel interrupt stops a person's cell on the main shell.
+   ipykernel ignores SIGINT while the main shell is idle.
+2. If Hypernote has a subshell on that kernel, a small Python snippet stops the
+   cell running there. It raises `KeyboardInterrupt` through
+   `PyThreadState_SetAsyncExc` only while user code is on the thread's stack,
+   and cancels the task of a cell that is suspended in a top-level `await`.
+   On an idle subshell it does nothing: an exception raised there would end the
+   subshell's event loop, and every later Hypernote run would hang.
+
+The snippet travels on a second subshell that Hypernote keeps for interrupts.
+On the main shell it would wait behind a person's cell, or be dropped when that
+cell's error aborts the main shell's queue.
+
+A cell inside a long C call without a Python yield point (a request with no
+timeout, one long `time.sleep`) stops only when that call returns.
 
 Hypernote's notebook interrupt endpoint first requires the runtime room already
 owned by that notebook. It never calls runtime creation, so interrupting a
 never-opened notebook returns an error instead of launching a kernel to stop it.
 
-### 3. Restart-with-cleanup (so subsequent runs work)
+### 3. Cleanup when the kernel process goes away (so subsequent runs work)
+
+nbmodel's worker waits on the kernel's sockets with no deadline, so its result
+never arrives once the process is gone. Each way to lose a kernel reaches
+`cleanup_after_restart`, and `ExecutionOrchestrator._poll_request` ends the job:
+
+- **Crash with autorestart (the default).** The autorestarter callback evicts
+  the state. The next queued job waits for the new process before it builds a
+  client, because a kernel that dies early restarts on new ports.
+- **Restart from Lab.** The route override below evicts the state.
+- **Shutdown, or too many failed restarts.** The kernel leaves the kernel
+  manager, which the poll loop checks every second.
+- **Crash without autorestart.** The poll loop gives up once the process has
+  been dead for 10 seconds, long enough not to mistake a restart for a death.
 
 Explicit restart via `POST /api/kernels/{id}/restart` does NOT fire the
 autorestarter callbacks, so Hypernote's `subshell_id` cache and nbmodel's
@@ -115,7 +147,9 @@ See [src/hypernote/server/subshell.py](../src/hypernote/server/subshell.py)
 and [src/hypernote/server/handlers.py](../src/hypernote/server/handlers.py)
 for the implementations. Browser regression tests in
 [tests/test_browser_regression.py](../tests/test_browser_regression.py)
-prove all three behaviors over a real JupyterLab page.
+prove late-open, Stop and Restart over a real JupyterLab page;
+[tests/test_live_server.py](../tests/test_live_server.py) covers crashes and
+shutdowns.
 
 Subshells require ipykernel 7+ (IPython kernels). Other kernels fall back
 to the main shell, which means late-open during a long-running cell will

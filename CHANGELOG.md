@@ -24,6 +24,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Moving a cell to a missing target, or relative to itself, no longer deletes
+  the cell. The same applies to any move in a notebook older than nbformat 4.5.
+- JupyterLab's Stop button and `hypernote interrupt` stop a person's cell on a
+  kernel Hypernote has used, and an interrupt no longer makes the next Hypernote
+  run hang. A Hypernote cell waiting in a top-level `await` can be stopped too.
+- A kernel crash, restart or shutdown fails the running job and adds a
+  `KernelDied` error output to its cell. Before, a crash or shutdown left the
+  job `running` and blocked the notebook's queue.
+- Inserting a cell with an id already in use is refused with HTTP 409. Before,
+  the old cell was returned and the new source was stored under a random id. A
+  cell posted without an id now gets one.
 - The PyPI publish-only job disables setup-uv caching, preventing successful
   publications from being reported as failed during empty-cache cleanup.
 

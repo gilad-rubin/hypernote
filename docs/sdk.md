@@ -49,6 +49,9 @@ cell. If exact empty state matters, create the notebook with
 - `insert_code(...)`
 - `insert_markdown(...)`
 
+An `id` that the notebook already uses raises `HypernoteError`. To change that
+cell, use `nb.cells["id"].replace(...)`.
+
 ### `CellHandle`
 
 - `id`

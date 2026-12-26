@@ -199,7 +199,8 @@ preserves `output_preview`; use
   ]
   ```
   Each object supports `source`, optional `type` or `cell_type` (`code` or
-  `markdown`), and optional `id`.
+  `markdown`), and optional `id`. An `id` already in the notebook is refused:
+  to rerun a changed cell, use `edit replace` and then `exec`.
   ```bash
   uv run hypernote ix "$notebook_path" --cells-file tmp/cells.json --brief
   ```

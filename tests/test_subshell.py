@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import queue
 import time
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
@@ -376,27 +377,20 @@ def test_cleanup_after_restart_is_safe_when_kernel_unknown():
     cleanup_after_restart(_EmptyStack(), "unknown-kernel")  # should not raise
 
 
-async def test_register_restart_hook_clears_subshell_on_restart(kernel_client):
-    """Simulating the autorestarter firing should drop the cached subshell id."""
-    subshell_id = await ensure_subshell(kernel_client)
-    assert subshell_id is not None
+async def test_restart_hook_evicts_the_dead_kernels_client(kernel_client):
+    await ensure_subshell(kernel_client)
     install_subshell_routing(kernel_client)
+    stack = SimpleNamespace(_ExecutionStack__kernel_clients={"test-kernel": kernel_client})
 
     km_stub = _StubKernelManager()
-    register_restart_hook(km_stub, "test-kernel", kernel_client)
-
-    # Idempotent — a second registration is a no-op.
-    register_restart_hook(km_stub, "test-kernel", kernel_client)
+    register_restart_hook(km_stub, "test-kernel", kernel_client, stack)
+    register_restart_hook(km_stub, "test-kernel", kernel_client, stack)
     assert len(km_stub.callbacks) == 1
     kernel_id, callback, event = km_stub.callbacks[0]
     assert kernel_id == "test-kernel"
     assert event == "restart"
 
     callback()
-    assert not has_subshell(kernel_client)
 
-    # Routing should still be installed; the next ensure_subshell should
-    # request a new id from the (still-running) kernel.
-    new_id = await ensure_subshell(kernel_client)
-    assert new_id is not None
-    assert new_id != subshell_id
+    assert stack._ExecutionStack__kernel_clients == {}
+    assert not has_subshell(kernel_client)

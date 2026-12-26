@@ -16,18 +16,12 @@ from hypernote.runtime_manager import (
 class MockKernelManager:
     def __init__(self):
         self._alive: set[str] = set()
-        self.interrupted: list[str] = []
 
     def __contains__(self, kernel_id: str) -> bool:
         return kernel_id in self._alive
 
     async def shutdown_kernel(self, kernel_id: str) -> None:
         self._alive.discard(kernel_id)
-
-    async def interrupt_kernel(self, kernel_id: str) -> None:
-        if kernel_id not in self._alive:
-            raise ValueError(f"Kernel {kernel_id} not alive")
-        self.interrupted.append(kernel_id)
 
 
 class MockSessionManager:
@@ -139,12 +133,6 @@ async def test_stop_runtime_stops_session_and_kernel(
     await manager.stop_runtime(room.room_id)
     assert room.state == RuntimeState.STOPPED
     assert kernel_id not in kernel_manager._alive
-
-
-async def test_interrupt_runtime(manager: RuntimeManager, kernel_manager: MockKernelManager):
-    room = await manager.open_runtime("nb-1.ipynb", "client-a")
-    await manager.interrupt_runtime(room.room_id)
-    assert room.kernel_id in kernel_manager.interrupted
 
 
 async def test_gc_stops_idle_detached(manager: RuntimeManager):
