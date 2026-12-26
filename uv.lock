@@ -543,7 +543,7 @@ requires-dist = [
     { name = "jupyter-docprovider", specifier = ">=2.0" },
     { name = "jupyter-server", specifier = ">=2.16" },
     { name = "jupyter-server-nbmodel", specifier = "==0.1.1a4" },
-    { name = "jupyter-server-ydoc", specifier = ">=1.0" },
+    { name = "jupyter-server-ydoc", specifier = ">=1.0,<2.4" },
     { name = "jupyterlab", specifier = ">=4.0" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.40" },
     { name = "pycrdt", specifier = ">=0.12" },

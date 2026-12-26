@@ -39,6 +39,8 @@ All notable changes to this project will be documented in this file.
   about a minute after the tab closed was lost, though the job said `succeeded`.
 - Hypernote checks its pinned `jupyter-server-nbmodel` when the server starts, as
   0.6.0 meant to; the check was never called. This needs `jupyter-server` 2.16.
+- Hypernote requires `jupyter-server-ydoc` below 2.4. That release moved the
+  document locks Hypernote uses, so opening a notebook failed with it.
 - Notebooks older than nbformat 4.5, which have no cell ids, can be read, edited
   and run. Before, `status` and every edit or run of a cell failed. They get ids
   when opened, and the first edit or run saves them as 4.5.

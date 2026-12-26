@@ -1,13 +1,6 @@
 """Keep Jupyter from dropping a shared document that a run still writes to.
 
-jupyter-server-ydoc drops a document some time after its last tab closes. It counts
-tabs only, so a cell still running then writes the rest of its output to a document
-nobody reads, and a cell still queued finds none. Every notebook run, whoever started
-it, goes through nbmodel's ``ExecutionStack.put``, so that is where runs are counted.
-
-The check sits in ``delete_room`` because Jupyter calls that under the room's lock,
-which Hypernote also takes to open a document: no run can start in between.
-"""
+Why the check sits where it does: ``dev/current-architecture.md``."""
 
 from __future__ import annotations
 
