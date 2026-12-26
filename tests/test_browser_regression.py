@@ -456,7 +456,14 @@ def _exec(server: LiveServer, notebook_path: str, *options: str) -> dict:
 
 
 def _saved_cell(server: LiveServer, notebook_path: str, index: int) -> dict:
-    return json.loads((server.root_dir / notebook_path).read_text())["cells"][index]
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return json.loads((server.root_dir / notebook_path).read_text())["cells"][index]
+        except json.JSONDecodeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def _saved_text(server: LiveServer, notebook_path: str, index: int) -> str:
@@ -503,8 +510,13 @@ def test_a_persons_cells_keep_their_output_after_the_last_tab_closes(
 ):
     server = quick_cleanup_server
     notebook_path = _open_notebook_with_a_long_cell(
-        page, server, code_cell("queued", "print('queued-cell', 6 * 7)")
+        page,
+        server,
+        code_cell("queued", "print('queued-cell', 6 * 7)"),
+        code_cell("warm-up", "1"),
     )
+    nb = hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+    assert nb.cells["warm-up"].run().wait(timeout=30).status.value == "succeeded"
     cell = _wait_for_cell(page, "outlives-its-tab")
     cell.locator(".cm-content").click()
     page.keyboard.press("Shift+Enter")
