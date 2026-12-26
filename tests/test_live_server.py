@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 
+import nbformat
 import pytest
 from click.testing import CliRunner
 from jupyter_client import AsyncKernelClient, find_connection_file
@@ -432,7 +434,7 @@ async def test_stop_ends_a_persons_cell_on_a_kernel_hypernote_used(
         reply = await asyncio.wait_for(persons_cell, timeout=4)
         assert reply["content"].get("ename") == "KeyboardInterrupt"
         if hypernote_is_running:
-            assert await _final_status(hypernote_api, running, timeout=4) == "failed"
+            assert await _final_status(hypernote_api, running, timeout=4) == "interrupted"
 
     await stop()
     following = await _execute(hypernote_api, notebook, "quick")
@@ -546,3 +548,318 @@ async def test_insert_refuses_an_id_in_use_and_generates_a_missing_one(
     assert [cell["id"] for cell in cells] == ["a", *generated]
     assert all(generated) and len(set(generated)) == 2
     assert cells[0]["source"] == "print('old')"
+
+
+def _write_old_notebook(live_server: LiveServer, name: str, minor: int, *cells: dict) -> str:
+    path = f"{name}-{minor}-{time.monotonic_ns()}.ipynb"
+    model = notebook_model(*cells)["content"]
+    for cell in model["cells"]:
+        cell.pop("id", None)
+    model["nbformat_minor"] = minor
+    (live_server.root_dir / path).write_text(json.dumps(model))
+    return path
+
+
+def _markdown_cell(cell_id: str, source: str) -> dict:
+    return {"id": cell_id, "cell_type": "markdown", "metadata": {}, "source": source}
+
+
+def _connect(live_server: LiveServer, path: str) -> hypernote.Notebook:
+    return hypernote.connect(path, server=live_server.base_url, token=live_server.token)
+
+
+@pytest.mark.parametrize("minor", [0, 4])
+def test_notebook_older_than_cell_ids_works_everywhere(live_server: LiveServer, minor):
+    path = _write_old_notebook(
+        live_server,
+        "old-format",
+        minor,
+        code_cell("", "value = 40\nprint(value)"),
+        _markdown_cell("", "# Title"),
+        code_cell("", "print(value + 2)"),
+        code_cell("", "pass"),
+        code_cell("", "pass"),
+    )
+    file = live_server.root_dir / path
+    original = file.read_bytes()
+    nb = _connect(live_server, path)
+
+    ids = [cell.id for cell in nb.status().cells]
+    assert len(set(ids)) == 5
+    assert [cell.id for cell in nb.status(full=True).cells] == ids
+    assert [cell.id for cell in nb.cells] == ids
+    assert [nb.cells[cell_id].id for cell_id in ids] == ids
+    time.sleep(2)
+    assert file.read_bytes() == original
+
+    first, title, second, spare, unused = ids
+    assert nb.run(first, second).wait(30).status.value == "succeeded"
+    assert "42" in collect_stream_text(nb.cells[second].outputs)
+    nb.cells[title].replace("# New title")
+    nb.cells[title].move(before=first)
+    nb.cells.insert_code("print('new')", id="new", after=title)
+    nb.cells[second].clear_outputs()
+    nb.cells[spare].delete()
+
+    saved = nbformat.reads(file.read_text(), as_version=nbformat.NO_CONVERT)
+    nbformat.validate(saved)
+    assert saved.nbformat_minor == 5
+    assert [cell.id for cell in saved.cells] == [title, "new", first, second, unused]
+    assert saved.cells[0].source == "# New title"
+    assert "40" in collect_stream_text(saved.cells[2].outputs)
+    assert saved.cells[3].outputs == []
+
+
+def test_cell_ids_of_an_old_notebook_survive_a_change_to_its_file(live_server: LiveServer):
+    path = _write_old_notebook(
+        live_server, "old-changed", 4, code_cell("", "a = 1"), code_cell("", "b = 2")
+    )
+    nb = _connect(live_server, path)
+    ids = [cell.id for cell in nb.status().cells]
+    file = live_server.root_dir / path
+    model = json.loads(file.read_text())
+    model["cells"].insert(0, {**model["cells"][0], "source": "print('pulled')"})
+    file.write_text(json.dumps(model))
+
+    deadline = time.monotonic() + 15
+    while len(cells := nb.status().cells) != 3 and time.monotonic() < deadline:
+        time.sleep(0.25)
+
+    assert [cell.id for cell in cells[1:]] == ids
+    assert cells[0].id not in ids
+
+
+async def test_running_a_text_cell_is_refused_and_frees_the_queue(
+    hypernote_api, jupyter_api, live_server: LiveServer
+):
+    path = f"hypernote-run-text-{time.monotonic_ns()}.ipynb"
+    await create_notebook(
+        jupyter_api,
+        path,
+        code_cell("quick", "print(1)"),
+        _markdown_cell("title", "# Title"),
+        {**_markdown_cell("note", "raw text"), "cell_type": "raw"},
+    )
+    notebook = f"/notebooks/{urllib.parse.quote(path, safe='')}"
+    nb = await asyncio.to_thread(_connect, live_server, path)
+
+    for cell_ids in (["title"], ["note"], ["quick", "title"]):
+        response = await hypernote_api.post(f"{notebook}/execute", json={"cell_ids": cell_ids})
+        assert response.status_code == 400
+        assert "cell, not code" in response.text
+    with pytest.raises(HypernoteError, match="'title' is a markdown cell, not code"):
+        await asyncio.to_thread(nb.run, "title")
+
+    following = await _execute(hypernote_api, notebook, "quick")
+    assert await _final_status(hypernote_api, following, timeout=30) == "succeeded"
+
+
+async def test_queued_cell_that_becomes_text_fails_instead_of_hanging(hypernote_api, jupyter_api):
+    _, notebook = await _notebook_with(
+        jupyter_api,
+        "hypernote-becomes-text",
+        slow="import time\nprint('started', flush=True)\ntime.sleep(2)",
+        changes="print(1)",
+    )
+    slow = await _execute(hypernote_api, notebook, "slow")
+    await _wait_for_cell_output(hypernote_api, notebook, "slow")
+    queued = await _execute(hypernote_api, notebook, "changes")
+    (await hypernote_api.delete(f"{notebook}/cells/changes")).raise_for_status()
+    response = await hypernote_api.post(
+        f"{notebook}/cells", json={"id": "changes", "cell_type": "markdown", "source": "text"}
+    )
+    response.raise_for_status()
+
+    assert await _final_status(hypernote_api, slow, timeout=10) == "succeeded"
+    assert await _final_status(hypernote_api, queued, timeout=10) == "failed"
+
+
+async def test_text_cells_are_saved_without_code_cell_fields(hypernote_api, jupyter_api):
+    path, notebook = await _notebook_with(jupyter_api, "hypernote-text-cells", a="print(1)")
+    for cell_type in ("markdown", "raw"):
+        response = await hypernote_api.post(
+            f"{notebook}/cells",
+            json={"id": cell_type, "cell_type": cell_type, "source": "text"},
+        )
+        response.raise_for_status()
+        cleared = await hypernote_api.post(f"{notebook}/cells/{cell_type}/clear-outputs", json={})
+        assert cleared.status_code == 400
+        assert f"'{cell_type}' is a {cell_type} cell" in cleared.text
+    cleared = await hypernote_api.post(f"{notebook}/cells/missing/clear-outputs", json={})
+    assert cleared.status_code == 404
+
+    response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    nbformat.validate(nbformat.from_dict(response.json()["content"]))
+
+
+async def test_created_notebook_saves_text_cells_without_code_cell_fields(hypernote_api):
+    path = f"hypernote-created-{time.monotonic_ns()}.ipynb"
+    markdown = {**code_cell("title", "# Title"), "cell_type": "markdown"}
+    response = await hypernote_api.put(
+        f"/notebooks/{urllib.parse.quote(path, safe='')}/document",
+        json=notebook_model(markdown, code_cell("a", "print(1)")),
+    )
+
+    response.raise_for_status()
+    nbformat.validate(nbformat.from_dict(response.json()["content"]))
+
+
+async def test_simultaneous_first_edits_of_a_notebook_are_all_kept(hypernote_api, jupyter_api):
+    path, notebook = await _notebook_with(jupyter_api, "hypernote-first-edits", a="print(1)")
+
+    responses = await asyncio.gather(
+        *(
+            hypernote_api.post(f"{notebook}/cells", json={"id": f"new-{n}", "source": "pass"})
+            for n in range(6)
+        )
+    )
+
+    for response in responses:
+        response.raise_for_status()
+    response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
+    saved = {cell["id"] for cell in response.json()["content"]["cells"]}
+    assert saved == {"a", *(f"new-{n}" for n in range(6))}
+
+
+async def test_simultaneous_first_runs_of_a_notebook_all_succeed(hypernote_api, jupyter_api):
+    path, notebook = await _notebook_with(
+        jupyter_api, "hypernote-first-runs", a="print(1)", b="print(2)", c="print(3)"
+    )
+
+    jobs = await asyncio.gather(*(_execute(hypernote_api, notebook, cell) for cell in "abc"))
+
+    for job in jobs:
+        assert await _final_status(hypernote_api, job, timeout=30) == "succeeded"
+    sessions = (await jupyter_api.get("/api/sessions")).json()
+    assert len([session for session in sessions if session["path"] == path]) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        TEN_SECOND_LOOP,
+        "import asyncio\nprint('started', flush=True)\nawait asyncio.sleep(10)",
+        "print('started', flush=True)\ninput('waiting')",
+    ],
+    ids=["loop", "top-level-await", "awaiting-input"],
+)
+async def test_interrupted_job_says_so(hypernote_api, jupyter_api, source):
+    _, notebook = await _notebook_with(
+        jupyter_api, "hypernote-interrupted", stopped=source, wrong="1 / 0", quick="print(1)"
+    )
+    job = await _execute(hypernote_api, notebook, "stopped")
+    if "input" in source:
+        await await_job(hypernote_api, job, statuses={"awaiting_input"})
+    else:
+        await _wait_for_cell_output(hypernote_api, notebook, "stopped")
+
+    (await hypernote_api.post(f"{notebook}/interrupt", json={})).raise_for_status()
+
+    assert await _final_status(hypernote_api, job, timeout=5) == "interrupted"
+    runtime = (await hypernote_api.get(f"{notebook}/runtime")).json()
+    assert runtime["jobs"] == []
+    assert runtime["active_jobs"] == []
+    wrong = await _execute(hypernote_api, notebook, "wrong")
+    assert await _final_status(hypernote_api, wrong, timeout=10) == "failed"
+    following = await _execute(hypernote_api, notebook, "quick")
+    assert await _final_status(hypernote_api, following, timeout=10) == "succeeded"
+
+
+@pytest.mark.parametrize("hypernote_ran_before", [False, True])
+async def test_run_does_not_wait_for_a_persons_long_cell(
+    hypernote_api, jupyter_api, hypernote_ran_before
+):
+    _, notebook = await _notebook_with(jupyter_api, "hypernote-busy-main", quick="print(1)")
+    if hypernote_ran_before:
+        warm_up = await _execute(hypernote_api, notebook, "quick")
+        assert await _final_status(hypernote_api, warm_up, timeout=30) == "succeeded"
+    else:
+        (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
+    kernel_id = await _kernel_id(hypernote_api, notebook)
+
+    async with _persons_client(kernel_id) as person:
+        started = asyncio.Event()
+        persons_cell = asyncio.create_task(
+            person.execute_interactive(
+                "import time\nprint('started', flush=True)\n"
+                "for _ in range(900): time.sleep(0.05)",
+                allow_stdin=False,
+                output_hook=lambda msg: started.set() if msg["msg_type"] == "stream" else None,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=10)
+
+        job = await _execute(hypernote_api, notebook, "quick")
+
+        assert await _final_status(hypernote_api, job, timeout=40) == "succeeded"
+        assert not persons_cell.done()
+        (await jupyter_api.post(f"/api/kernels/{kernel_id}/interrupt")).raise_for_status()
+        await asyncio.wait_for(persons_cell, timeout=5)
+
+
+async def test_first_runs_that_ask_for_input_all_get_to_ask(hypernote_api, jupyter_api):
+    async def first_run(number: int) -> None:
+        _, notebook = await _notebook_with(
+            jupyter_api, f"hypernote-first-input-{number}", ask="input('Name? ')"
+        )
+        job = await _execute(hypernote_api, notebook, "ask")
+        await await_job(hypernote_api, job, statuses={"awaiting_input"})
+        (await hypernote_api.post(f"{notebook}/runtime/stop", json={})).raise_for_status()
+
+    await asyncio.gather(*(first_run(number) for number in range(8)))
+
+
+async def test_an_answer_reaches_a_run_that_started_during_a_persons_cell(
+    hypernote_api, jupyter_api
+):
+    _, notebook = await _notebook_with(
+        jupyter_api, "hypernote-busy-input", ask="print('hello', input('Name? '))"
+    )
+    (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
+    kernel_id = await _kernel_id(hypernote_api, notebook)
+
+    async with _persons_client(kernel_id) as person:
+        persons_cell = person.execute("import time; time.sleep(3)")
+        job = await _execute(hypernote_api, notebook, "ask")
+        await await_job(hypernote_api, job, statuses={"awaiting_input"})
+        while (await person.get_shell_msg(timeout=20))["parent_header"]["msg_id"] != persons_cell:
+            pass
+        await asyncio.sleep(0.5)
+
+        answer = await hypernote_api.post(f"/jobs/{job}/stdin", json={"value": "maya"})
+        answer.raise_for_status()
+
+        assert await _final_status(hypernote_api, job, timeout=10) == "succeeded"
+
+
+@pytest.mark.parametrize("hypernote_ran_before", [False, True])
+async def test_queued_run_leaves_a_lab_cells_replies_alone(
+    hypernote_api, jupyter_api, hypernote_ran_before
+):
+    _, notebook = await _notebook_with(jupyter_api, "hypernote-lab-cell", quick="print(1)")
+    if hypernote_ran_before:
+        warm_up = await _execute(hypernote_api, notebook, "quick")
+        assert await _final_status(hypernote_api, warm_up, timeout=30) == "succeeded"
+    else:
+        (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
+    kernel_id = await _kernel_id(hypernote_api, notebook)
+    response = await jupyter_api.post(
+        f"/api/kernels/{kernel_id}/execute",
+        json={
+            "code": "import time\ntime.sleep(0.5)\n"
+            "for n in range(40): print(n, flush=True); time.sleep(0.1)"
+        },
+    )
+    response.raise_for_status()
+    request = response.headers["Location"]
+    await asyncio.sleep(1)
+
+    job = await _execute(hypernote_api, notebook, "quick")
+
+    deadline = time.monotonic() + 15
+    while (result := await jupyter_api.get(request)).status_code == 202:
+        assert time.monotonic() < deadline, "the Lab cell never got its result"
+        await asyncio.sleep(0.25)
+    printed = collect_stream_text(json.loads(result.json()["outputs"]))
+    assert printed.split() == [str(n) for n in range(40)]
+    assert await _final_status(hypernote_api, job, timeout=15) == "succeeded"

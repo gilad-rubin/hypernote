@@ -57,11 +57,9 @@ PY
 uv lock
 ```
 
-The workflow's manual recovery path runs on `ubuntu-24.04` and uses GNU
-`sed -i -E` inline; this Python heredoc is the same edit but works the
-same way on macOS and Linux without remembering which `sed` is installed.
-Either way, the only change to `pyproject.toml` is the top-level
-`version` line.
+The only change to `pyproject.toml` is the top-level `version` line. The release
+workflow never edits it: it fails when the checked-in version is not the one it
+was asked to release.
 
 ```bash
 # 4. PR
@@ -97,40 +95,36 @@ the version bump.
 gh pr merge --merge   # or --squash, depending on team preference
 ```
 
-Merging a release PR to `master` is the release trigger. The release workflow
-reads the checked-in version from `pyproject.toml`, skips if `vX.Y.Z` already
-exists, and otherwise builds, tests, tags, publishes a GitHub release, and
-publishes to PyPI. `workflow_dispatch` remains available only as a recovery
-fallback; the normal path should not require a manual workflow run. Bot-authored
-runs are ignored so the workflow cannot self-trigger a second release. Recovery
-runs still require the requested version to be present in `pyproject.toml`; the
-workflow never edits or pushes release source.
+Merging a release PR to `master` is the release trigger: the
+[release workflow](../.github/workflows/release.yml) runs when a push to `master`
+changes `CHANGELOG.md`, `pyproject.toml`, `uv.lock` or the workflow itself. In order,
+it:
 
-The release workflow then, in order (matches
-[`.github/workflows/release.yml`](../.github/workflows/release.yml)):
+1. **Resolves the version** from `pyproject.toml`, or from the input of a manual run.
+   Only stable `X.Y.Z` versions are accepted.
+2. **Stops, successfully, if the tag `vX.Y.Z` exists.** Most merges end here, since
+   they keep the version of the last release.
+3. **Fails if `CHANGELOG.md` has no `## X.Y.Z` section**, or if `pyproject.toml`
+   declares another version.
+4. **Builds** the wheel and sdist with `uv build`.
+5. **Checks the artifacts**: `twine check --strict`, no file that must not ship, and
+   an isolated install of the wheel that runs `hypernote --help` and asserts the
+   version and the Jupyter server extension entry point.
+6. **Runs the full test suite**, live and browser tests included, with the same
+   headless Chromium as `CI` (`playwright install --only-shell chromium`).
+7. **Uploads the artifacts** and their `SHA256SUMS` for the next jobs.
+8. **Publishes to PyPI** by Trusted Publishing (OIDC) from the `pypi` environment, with
+   no stored token. A required reviewer on that environment approves each release.
+9. **Checks that PyPI serves the same bytes**, by SHA-256.
+10. **Creates the tag and the GitHub release** together, with the changelog section as
+    its notes and the artifacts attached.
 
-1. **Resolves and validates** the release version: `workflow_dispatch` uses the
-   explicit input, while merge-to-`master` reads `project.version` from
-   `pyproject.toml`.
-2. **Skips duplicate releases** if the `vX.Y.Z` tag already exists on a
-   merge-to-`master` run.
-3. **Ensures the version is checked in.** Release PRs should already have the
-   version bump and lock refresh. Manual fallback runs fail on a mismatch rather
-   than editing the source branch.
-4. **Builds** wheel + sdist via `uv build`.
-5. **Verifies the wheel** by running its installed `hypernote --help` command and
-   checking the installed Jupyter server extension entry point.
-6. **Uploads the build artifacts** for the publish job.
-7. **Runs the full test suite** under `--extra dev`, including Playwright with `--with-deps chromium`.
-8. **Creates and pushes the `vX.Y.Z` git tag** after build and tests pass,
-   using the `github-actions[bot]` identity for the annotated tag.
-   Reruns tolerate an existing tag only when it already points at the current
-   commit.
-9. **Creates or updates the GitHub release** from the tag.
-10. **Publishes** wheel + sdist to PyPI under `PYPI_API_TOKEN` (configured as a
-    GitHub Actions secret). This upload-only job disables setup-uv caching
-    because it installs no project dependencies and has no cache to restore or
-    save.
+So nothing is tagged before PyPI has the files. A failed job can be rerun: files PyPI
+already has are skipped, and an existing GitHub release gets its files again.
+
+`workflow_dispatch` runs the same steps by hand for a version that is checked in. With
+`publish_to_pypi` set to `false` it stops after step 7: a dry run that publishes and tags
+nothing.
 
 Past releases took ~2-3 minutes end-to-end.
 

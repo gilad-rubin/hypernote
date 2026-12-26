@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,6 +61,9 @@ class FakeNotebookAccessor:
 
     async def get_kernelspec_name(self, notebook_id: str) -> str:  # noqa: ARG002
         return "python3"
+
+    async def require_code_cells(self, notebook_id: str, cell_ids: list[str]) -> None:  # noqa: ARG002
+        return None
 
     async def get_cell_source(self, notebook_id: str, cell_id: str) -> str:  # noqa: ARG002
         return "print(42)"
@@ -309,3 +314,118 @@ async def test_job_keeps_running_while_its_kernel_is_alive(monkeypatch):
     assert status == JobStatus.RUNNING
     assert busy
     assert deaths == []
+
+
+class EndedExecutionStack(FakeExecutionStack):
+    def __init__(self, status: str, ename: str | None = None) -> None:
+        super().__init__()
+        self.result: dict | None = None
+        outputs = [] if ename is None else [{"output_type": "error", "ename": ename}]
+        self.ended = {"status": status, "outputs": json.dumps(outputs)}
+
+    def get(self, kernel_id: str, request_uid: str) -> dict | None:  # noqa: ARG002
+        return self.result
+
+
+@pytest.mark.parametrize(
+    ("status", "ename", "stopped", "expected"),
+    [
+        ("error", "KeyboardInterrupt", True, JobStatus.INTERRUPTED),
+        ("error", "KeyboardInterrupt", False, JobStatus.INTERRUPTED),
+        ("error", "CancelledError", True, JobStatus.INTERRUPTED),
+        ("aborted", None, True, JobStatus.INTERRUPTED),
+        ("error", "CancelledError", False, JobStatus.FAILED),
+        ("error", "ValueError", False, JobStatus.FAILED),
+        ("error", "ValueError", True, JobStatus.FAILED),
+        ("aborted", None, False, JobStatus.FAILED),
+        ("ok", None, True, JobStatus.SUCCEEDED),
+    ],
+)
+async def test_job_status_says_how_its_cell_ended(monkeypatch, status, ename, stopped, expected):
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    runtime_manager = FakeRuntimeManager(room)
+    runtime_manager.kernel_manager = SimpleNamespace(interrupt_kernel=lambda kernel_id: None)
+    ledger = MemoryLedger()
+    stack = EndedExecutionStack(status, ename)
+    orchestrator = make_orchestrator(runtime_manager, ledger, stack)
+    monkeypatch.setattr(orchestrator, "_ensure_kernel_client_ready", _ready)
+
+    job = await orchestrator.queue_execution("demo.ipynb", ["a"], "agent-1", ActorType.AGENT)
+    await asyncio.sleep(0.05)
+    if stopped:
+        await orchestrator.interrupt("demo.ipynb", "person", ActorType.HUMAN)
+    stack.result = stack.ended
+    await asyncio.sleep(0.2)
+
+    finished = await ledger.get_job(job.job_id)
+    assert finished.status == expected
+    assert finished.completed_at is not None
+    assert await orchestrator.list_active_jobs("demo.ipynb") == []
+
+
+async def test_stdin_and_interrupt_records_are_complete_when_they_are_written():
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    runtime_manager = FakeRuntimeManager(room)
+    runtime_manager.kernel_manager = SimpleNamespace(interrupt_kernel=lambda kernel_id: None)
+    ledger = MemoryLedger()
+    orchestrator = make_orchestrator(runtime_manager, ledger)
+    job = await ledger.create_job(
+        notebook_id="demo.ipynb",
+        actor_id="agent-1",
+        actor_type=ActorType.AGENT,
+        action=JobAction.EXECUTE,
+        runtime_id="room-1",
+    )
+    await ledger.update_job_status(job.job_id, JobStatus.AWAITING_INPUT)
+
+    await orchestrator.send_stdin(job.job_id, "hello", "agent-1", ActorType.AGENT)
+    await orchestrator.interrupt("demo.ipynb", "agent-1", ActorType.AGENT)
+
+    active = await orchestrator.list_active_jobs("demo.ipynb")
+    assert [entry.job_id for entry in active] == [job.job_id]
+    records = [
+        entry
+        for entry in await orchestrator.list_jobs("demo.ipynb")
+        if entry.action != JobAction.EXECUTE
+    ]
+    assert {entry.action for entry in records} == {JobAction.STDIN_REPLY, JobAction.INTERRUPT}
+    for entry in records:
+        assert entry.status == JobStatus.SUCCEEDED
+        assert entry.started_at is not None
+        assert entry.completed_at is not None
+
+
+async def test_stdin_replies_do_not_push_the_job_they_answer_out_of_the_ledger():
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    ledger = MemoryLedger()
+    orchestrator = make_orchestrator(FakeRuntimeManager(room), ledger)
+    job = await ledger.create_job(
+        notebook_id="demo.ipynb",
+        actor_id="agent-1",
+        actor_type=ActorType.AGENT,
+        action=JobAction.EXECUTE,
+        runtime_id="room-1",
+    )
+    for _ in range(50):
+        await ledger.update_job_status(job.job_id, JobStatus.AWAITING_INPUT)
+        await orchestrator.send_stdin(job.job_id, "hello", "agent-1", ActorType.AGENT)
+
+    await ledger.update_job_status(job.job_id, JobStatus.SUCCEEDED)
+
+    assert (await ledger.get_job(job.job_id)).status == JobStatus.SUCCEEDED
+    assert len(await ledger.list_jobs("demo.ipynb")) == 21

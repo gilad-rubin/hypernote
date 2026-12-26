@@ -25,6 +25,12 @@ Hypernote-owned control-plane state is intentionally ephemeral:
 - cell attribution currently lives in the same in-memory control plane
 - stopping a runtime, GC eviction, or restarting the server clears that control-plane state
 
+A runtime is stopped after an hour in which its kernel ran nothing, however it was
+opened: by a run, `runtime.ensure()`, `restart()` or `hypernote runtime ensure`. A
+queued or running job, a cell running for anyone else, and recent activity from any
+client all keep it. `live-attached` only says that a client asked for the runtime
+through `ensure()`; it does not keep the kernel, and there is nothing to detach.
+
 Notebook contents and outputs still persist because Jupyter owns the `.ipynb` document.
 
 ## Collaboration journal
@@ -53,6 +59,7 @@ Hypernote rejects silent reuse. Stop or restart the runtime to pick up the new k
 ## Invariants
 
 - notebook edits and execution must use one logical document truth
+- a notebook has at most one Hypernote runtime: starts and stops of the same notebook wait for each other
 - open or closed JupyterLab tabs must not change correctness
 - opening a notebook mid-execution should show already-produced output immediately
 - late-open should continue streaming without restarting or duplicating execution
@@ -74,7 +81,8 @@ Native JupyterLab toolbar/keyboard actions are wired transparently:
 - **Stop / interrupt** — Hypernote's extension overrides
   `POST /api/kernels/{id}/interrupt`. Stop ends every cell running on the
   kernel, on the main shell and in Hypernote's subshell, whoever started it.
-  `hypernote interrupt` does the same.
+  `hypernote interrupt` does the same. A Hypernote job it stops ends as
+  `interrupted`.
 - **Restart** — Hypernote's extension overrides
   `POST /api/kernels/{id}/restart`. After the kernel process restarts the
   override evicts nbmodel's stale kernel client + worker and clears the

@@ -212,29 +212,21 @@ preserves `output_preview`; use
 
 ## sp in notebooks
 
-Superposition's `sp` package (the `superposition` repo) runs cleanly inside a
-notebook kernel with a two-line preamble — no hand-rolled worker-thread helper
-needed:
+Superposition's `sp` package (the `superposition` repo, installed with its
+`phoenix` extra) runs inside a notebook kernel. Its calls are synchronous, so
+use them directly in a cell:
 
 ```python
-from dotenv import load_dotenv
-load_dotenv()  # repo .env, e.g. OPENAI_API_KEY
-
 import sp
-sp.use_workspace("<repo_root>/.sp/notebooks/<demo-name>")  # records/ + kb/ subfolders
+
+world = sp.local.sandbox(operator="maya")  # a disposable world in a temp folder
+session = world.login()
 ```
 
-`sp.use_workspace(root)` sets `SP_RECORDS_DIR`/`SP_KB_ROOT` under `root` and
-resets `sp`'s cached store/registry, so every following `sp` call — including
-plain synchronous ones like `sp.run(...)` — lands in that scratch workspace.
-Nothing is created eagerly; the records store and each Knowledge Base folder
-are born lazily on first write.
-
-`sp.run(...)` is loop-safe: call it directly from a notebook cell exactly as
-you would from a plain script. It detects the kernel's already-running
-asyncio loop and executes off it on a worker thread automatically — there is
-no `run_sync` helper to define yourself and no need to reach for `sp.arun`
-just because you are in a kernel.
+Pass `data_dir="<repo_root>/.sp/notebooks/<demo-name>"` to choose the folder, and
+call `world.close()` in the last cell. To work on records that already exist, open
+them with `sp.open(data_dir)`, or connect to a running gate with `sp.connect(url)`,
+and log in with that world's credential.
 
 ## Core Workflow
 

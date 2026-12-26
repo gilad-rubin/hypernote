@@ -40,7 +40,12 @@ Jupyter shared document + kernel/session primitives
 - runtime creation must resolve the desired kernel from an explicit override, otherwise the
   notebook metadata kernelspec, otherwise `python3`
 - Hypernote must not silently reuse a live runtime if the notebook now targets a different kernel
-- a detached runtime with active jobs is never eligible for idle collection
+- a runtime is collected when it has no active job and its kernel has been unused
+  for the idle limit, whoever used it last; an attached client does not count,
+  because no client reports that it left
+- starts and stops of one notebook's runtime hold one lock, and so does opening its
+  shared document (the same lock Jupyter's websocket handler takes), so
+  simultaneous first requests share one kernel and one document
 - queued jobs remain strongly owned by the execution orchestrator until they
   finish, and extension shutdown drains them before runtime cleanup
 - interrupt and stdin require an existing live runtime; control operations do
@@ -48,6 +53,14 @@ Jupyter shared document + kernel/session primitives
 - a job ends when its kernel does: a crash, a restart or a shutdown fails the
   running job, writes a `KernelDied` error output to its cell and releases the
   notebook's queue
+- a job an interrupt ended is `interrupted`; interrupts and stdin replies are
+  recorded as already done, and do not push jobs out of the ledger's history
+- only code cells carry `outputs` and `execution_count`, and only they run: other
+  ids are refused with HTTP 400 before a job is queued, and nbmodel's worker is
+  never handed one, because it would drop the request without a result
+- a notebook older than nbformat 4.5 is upgraded in the shared document when it is
+  opened, with cell ids made from the cells' text; the file changes with the first
+  edit or run
 - a cell id names one cell: inserts and new notebooks that repeat an id are
   refused with HTTP 409
 - an edit resolves every cell it names before it changes the document
@@ -89,6 +102,13 @@ main shell stays free to answer `kernel_info_request` from any client (e.g.
 a JupyterLab tab loading the same notebook), so Lab's notebook UI can
 finish its init handshake and render cells while a Hypernote-driven cell
 is still executing.
+
+The same holds the other way: a run does not wait for code that a direct client
+runs on the main shell. `connect_client` asks for `kernel_info` on the control
+channel too, on a connection of its own, and opens the channels of nbmodel's new
+client only once the kernel answers: the kernel drops an `input()` question sent
+to a channel that is still connecting. Once the channels run, nbmodel's worker may
+be reading a Lab cell's replies from them, so nothing else reads them.
 
 ### 2. Subshell-aware interrupt (so the Stop button works)
 

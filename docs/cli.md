@@ -96,9 +96,12 @@ Commands that wait on a job (`run-all`, `restart-run-all`, `exec`, `ix`, and
 on `$?` without parsing JSON:
 
 - `0` — the job(s) succeeded, or ended `awaiting_input` (a recoverable pause).
-- `1` — the job ended `failed` or `interrupted`. The JSON result (including a
-  batch `ix` partial-state summary with `halt_reason`) is still written to
-  stdout first; only the process exit code reflects the failure.
+- `1` — the job ended `failed` (a cell raised an error, or the kernel died) or
+  `interrupted` (`hypernote interrupt` or JupyterLab's Stop ended it, so the cell
+  shows `KeyboardInterrupt`, or `CancelledError` in a top-level `await`). The
+  JSON result (including a batch `ix` partial-state summary with `halt_reason`)
+  is still written to stdout first; only the process exit code reflects the
+  failure.
 
 This includes the `exec --no-wait` then `job await` pattern: `exec --no-wait`
 returns before the outcome is known so it always exits `0`, and the later
@@ -254,7 +257,8 @@ reports the file paths under `saved_images`.
 
 - `ix --cells-file` inserts and runs cells sequentially
 - if a code cell fails, is interrupted, or awaits input, later cells may not exist yet
-- batch `ix` summaries now report `halt_reason` and `last_processed_cell_id` when they stop early
+- batch `ix` summaries report `halt_reason` (`job_failed`, `job_interrupted` or
+  `awaiting_input`) and `last_processed_cell_id` when they stop early
 - timeout errors include the job id, last known status, and a recovery hint pointing to `job get` and `cat`
 - cells-file output can emit one result per executed code cell plus the final
   aggregate; markdown cells appear in the aggregate rather than as standalone
