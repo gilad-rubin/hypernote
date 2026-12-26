@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   quality:
     name: Quality
@@ -59,9 +63,10 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --extra dev
-      - run: uv run playwright install --with-deps chromium
+      - run: uv run playwright install --only-shell chromium
       - run: >-
           HYPERNOTE_INTEGRATION=1 uv run python -m pytest -q
+          -n 3 --dist worksteal --durations 5
           tests/test_live_server.py tests/test_browser_regression.py
 
   package:
