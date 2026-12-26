@@ -413,8 +413,8 @@ class InterruptHandler(BaseHypernoteHandler):
 class KernelInterruptInterceptHandler(BaseHypernoteHandler):
     """Override Jupyter Server's POST /api/kernels/{kernel_id}/interrupt.
 
-    JupyterLab's Stop button posts here. The default handler's SIGINT stops a
-    person's cell but never reaches a Hypernote cell in its subshell.
+    JupyterLab's Stop button posts here. The default handler's SIGINT stops the
+    main shell but never reaches a cell in Hypernote's subshell.
     """
 
     @tornado.web.authenticated

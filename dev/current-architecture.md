@@ -99,18 +99,21 @@ not the subshell. Hypernote's extension overrides the
 interrupt endpoint takes the same path, `ExecutionOrchestrator.interrupt_kernel`.
 It always does both halves, so it never has to guess who is running:
 
-1. The normal kernel interrupt stops a person's cell on the main shell.
-   ipykernel ignores SIGINT while the main shell is idle.
+1. The normal kernel interrupt stops the main shell, where a Lab console, VS
+   Code or any other direct client runs its code. ipykernel ignores SIGINT
+   while the main shell is idle.
 2. If Hypernote has a subshell on that kernel, a small Python snippet stops the
-   cell running there. It raises `KeyboardInterrupt` through
-   `PyThreadState_SetAsyncExc` only while user code is on the thread's stack,
-   and cancels the task of a cell that is suspended in a top-level `await`.
+   cell running there, whether Hypernote started it or a person ran a notebook
+   cell from Lab, which nbmodel sends through the same client. It raises
+   `KeyboardInterrupt` through `PyThreadState_SetAsyncExc` only while user code
+   is on the thread's stack, and cancels the task of a cell that is suspended in
+   a top-level `await`.
    On an idle subshell it does nothing: an exception raised there would end the
    subshell's event loop, and every later Hypernote run would hang.
 
 The snippet travels on a second subshell that Hypernote keeps for interrupts.
-On the main shell it would wait behind a person's cell, or be dropped when that
-cell's error aborts the main shell's queue.
+On the main shell it would wait behind the code running there, or be dropped
+when that code's error aborts the main shell's queue.
 
 A cell inside a long C call without a Python yield point (a request with no
 timeout, one long `time.sleep`) stops only when that call returns.

@@ -26,9 +26,10 @@ All notable changes to this project will be documented in this file.
 
 - Moving a cell to a missing target, or relative to itself, no longer deletes
   the cell. The same applies to any move in a notebook older than nbformat 4.5.
-- JupyterLab's Stop button and `hypernote interrupt` stop a person's cell on a
-  kernel Hypernote has used, and an interrupt no longer makes the next Hypernote
-  run hang. A Hypernote cell waiting in a top-level `await` can be stopped too.
+- JupyterLab's Stop button and `hypernote interrupt` stop code that a Lab
+  console, VS Code or another client runs on a kernel Hypernote has used, and an
+  interrupt no longer makes the next Hypernote run hang. A Hypernote cell
+  waiting in a top-level `await` can be stopped too.
 - A kernel crash, restart or shutdown fails the running job and adds a
   `KernelDied` error output to its cell. Before, a crash or shutdown left the
   job `running` and blocked the notebook's queue.

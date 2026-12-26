@@ -594,7 +594,7 @@ class ExecutionOrchestrator:
         return room
 
     async def interrupt_kernel(self, kernel_id: str) -> None:
-        """Stop the cells a person and Hypernote are running on this kernel.
+        """Stop every cell running on this kernel, whoever started it.
 
         SIGINT only reaches the main shell, so the subshell gets its own interrupt.
         """
