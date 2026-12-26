@@ -52,6 +52,10 @@ cell. If exact empty state matters, create the notebook with
 An `id` that the notebook already uses raises `HypernoteError`. To change that
 cell, use `nb.cells["id"].replace(...)`.
 
+Notebooks older than nbformat 4.5 have no cell ids. Hypernote opens them as 4.5 and
+gives each cell an id made from its text, so reading the notebook again returns the
+same ids. Reading leaves the file as it is; the first edit or run saves it as 4.5.
+
 ### `CellHandle`
 
 - `id`
@@ -66,6 +70,9 @@ cell, use `nb.cells["id"].replace(...)`.
 - `run()`
 - `to_dict()`
 
+Only code cells have outputs and run: `clear_outputs()`, `run()` and `nb.run(id)`
+raise `HypernoteError` for a markdown or raw cell.
+
 ### `Runtime`
 
 - `status`
@@ -79,6 +86,8 @@ cell, use `nb.cells["id"].replace(...)`.
 
 `Runtime` reflects live notebook-scoped control-plane state. It is not durable across runtime stop or server restart.
 `Runtime.ensure()` reopens against the notebook's current metadata kernelspec.
+A runtime stops by itself after an hour in which its kernel ran nothing, also when
+`ensure()` or `restart()` opened it, so a script does not have to stop it.
 `Runtime.stop()` is idempotent when there is no runtime to stop: on a notebook whose kernel was
 never opened it is a pure no-op (returns the runtime without raising). `Notebook.restart()`
 therefore works on such a notebook — its stop step no-ops and its subsequent ensure step brings
@@ -97,6 +106,8 @@ up the fresh kernel.
 `Job` is a live coordination handle backed by Hypernote's in-memory ledger. It is intended for current execution flow and recent status, not long-term history.
 `Job.wait(timeout=...)` raises `ExecutionTimeoutError` with the job id, last known status, and
 CLI recovery hints for `job get` and `cat`.
+A job that `nb.interrupt()` or JupyterLab's Stop ended has the status
+`JobStatus.INTERRUPTED`; one whose cell raised its own error has `JobStatus.FAILED`.
 
 For agent scripts, prefer a bounded wait:
 

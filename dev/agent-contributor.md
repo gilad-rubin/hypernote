@@ -108,6 +108,8 @@ Default CLI contract:
   disable Jupyter's XSRF protection.
 - Hypernote's restart integration depends on pinned nbmodel internals. Missing
   required private attributes are a startup error, not a degraded warning.
+- A notebook's runtime starts, stops and first document opens each happen under
+  one lock per notebook. Do not start or stop a room outside `RuntimeManager`.
 - Keep control-plane state ephemeral. Do not add durable job history unless the
   product explicitly needs it.
 - Our system is part of done. After every meaningful change, update the relevant

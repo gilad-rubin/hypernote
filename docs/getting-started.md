@@ -144,7 +144,8 @@ you want one final aggregate with per-cell `output_preview` values. Use batch
 mode for known-good sequences rather than exploratory work.
 
 The cells file is a JSON array. Each object supports `source`, optional `type` or
-`cell_type` (`code` or `markdown`), and optional `id`:
+`cell_type` (`code` or `markdown`), and optional `id`. An `id` the notebook already
+uses is refused, so to change an existing cell use `edit replace` and then `exec`:
 
 ```json
 [
@@ -185,6 +186,12 @@ print(json.dumps(nb.status().cell(cell.id).output_preview(full_output=True)))
 a default blank code cell. If an exact empty notebook matters, create it first
 with `uv run hypernote create PATH --empty`, then connect with
 `hypernote.connect(PATH)`.
+
+## Older notebooks
+
+Notebooks older than nbformat 4.5 have no cell ids. Hypernote opens them as 4.5 and
+gives each cell an id, so `status` shows ids you can pass to `exec` and `edit`.
+Reading leaves the file as it is; the first edit or run saves it as 4.5.
 
 ## Key guarantee
 

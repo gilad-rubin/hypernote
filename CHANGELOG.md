@@ -18,12 +18,40 @@ All notable changes to this project will be documented in this file.
 - Artifacts are gated before publishing: `twine check --strict`, a manifest
   allowlist, and an isolated wheel install that asserts the exact version and
   the Jupyter server extension entry point.
-- The sdist now ships only `src/`, `README.md`, and `CHANGELOG.md`; it
+- The sdist now ships only `src/`, `README.md`, `CHANGELOG.md`, and `LICENSE`; it
   previously included the entire repository (dev notes, docs, CI config,
   agent instruction files).
+- A job that `hypernote interrupt`, `nb.interrupt()` or JupyterLab's Stop ended
+  has the status `interrupted`; before, it was `failed`. The CLI still exits
+  with 1 for both.
+- A kernel unused for an hour is stopped however it was opened. Before,
+  `runtime.ensure()`, `restart()` and `hypernote runtime ensure` kept it until
+  the server stopped.
+- Running a markdown or raw cell, or clearing its outputs, is refused with HTTP
+  400 (`HypernoteError` in the SDK).
+- The package ships its MIT license and its type information (`py.typed`), and
+  declares the `tornado` and `jupyter-core` dependencies it already used.
 
 ### Fixed
 
+- Notebooks older than nbformat 4.5, which have no cell ids, can be read, edited
+  and run. Before, `status` and every edit or run of a cell failed. They get ids
+  when opened, and the first edit or run saves them as 4.5.
+- Requests that start, stop or open the same notebook at the same moment share one
+  kernel and one document. Before, simultaneous first runs could start several
+  kernels and fail, and simultaneous first edits could be lost.
+- Running a markdown or raw cell no longer hangs the job and blocks the notebook's
+  queue.
+- A run no longer fails when a person's cell keeps the kernel busy for 30 seconds,
+  and no longer takes the replies and outputs of a cell a person runs from
+  JupyterLab.
+- Interrupting a cell that waits for `input()` ends its job. Before, the job stayed
+  `awaiting_input`.
+- A cell the kernel aborted is no longer reported as `succeeded`.
+- Interrupts and stdin replies are recorded as finished, and no longer stay
+  `queued` or push older jobs out of the job history.
+- Inserted, replaced, moved and created text cells no longer get `outputs` and
+  `execution_count`, which made the notebook invalid.
 - Moving a cell to a missing target, or relative to itself, no longer deletes
   the cell. The same applies to any move in a notebook older than nbformat 4.5.
 - JupyterLab's Stop button and `hypernote interrupt` stop code that a Lab

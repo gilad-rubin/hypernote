@@ -76,7 +76,7 @@ Notebook edits and execution must use one logical document truth, regardless of 
 
 ### Native JupyterLab kernel-action correctness
 
-- JupyterLab's Stop button (or the `notebook:interrupt-kernel` keyboard shortcut) terminates a Hypernote-driven cell with `KeyboardInterrupt`. The job moves from `running` to `failed` within ~1 second of the click and the cell shows the traceback.
+- JupyterLab's Stop button (or the `notebook:interrupt-kernel` keyboard shortcut) terminates a Hypernote-driven cell with `KeyboardInterrupt`. The job moves from `running` to `interrupted` within ~1 second of the click and the cell shows the traceback.
 - JupyterLab's Stop button also terminates a person's own cell on a kernel Hypernote has used, and the next Hypernote run succeeds.
 - JupyterLab's Restart button (or `notebook:restart-kernel`) leaves the kernel ready to run new cells: a subsequent SDK `cell.run()` against the restarted kernel succeeds rather than hanging on a stale nbmodel worker.
 - Both actions go through the standard Lab routes (`POST /api/kernels/{id}/interrupt` and `POST /api/kernels/{id}/restart`); Hypernote intercepts those routes server-side, so no Lab frontend extension is required.
@@ -128,7 +128,7 @@ Notebook edits and execution must use one logical document truth, regardless of 
 2. Open the notebook in JupyterLab.
 3. Wait until streamed output is visible in the cell.
 4. Issue the `notebook:interrupt-kernel` command (the same backend as the Stop toolbar button).
-5. Verify the job transitions from `running` to `failed` within a couple of seconds.
+5. Verify the job transitions from `running` to `interrupted` within a couple of seconds.
 6. Verify the cell content shows a `KeyboardInterrupt` traceback.
 
 ### Scenario F2: Lab Stop button on a person's cell after a Hypernote run

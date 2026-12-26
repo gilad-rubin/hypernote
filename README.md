@@ -12,7 +12,7 @@
 - agent-first CLI in `src/hypernote/cli/main.py`
 - Jupyter server extension for execution and runtime control
 - subshell-routed execute, interrupt, and restart so JupyterLab stays usable while Hypernote is running cells
-- notebook-scoped runtime lifecycle with attach, detach, recovery, and stop
+- notebook-scoped runtime lifecycle: one kernel per notebook, recovery, stop, and collection of kernels idle for an hour
 - job polling and `input()` round-trips for agent automation without requiring an open Lab tab
 - live-server and browser regression coverage for shared-document behavior
 
