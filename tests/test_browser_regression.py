@@ -509,7 +509,9 @@ def test_a_persons_cells_keep_their_output_after_the_last_tab_closes(
     cell.locator(".cm-content").click()
     page.keyboard.press("Shift+Enter")
     page.keyboard.press("Shift+Enter")
-    _wait_for_condition(lambda: LONG_RUN_MARKERS[0] in _cell_text(cell), timeout=20)
+    _wait_for_condition(
+        lambda: LONG_RUN_MARKERS[0] in _saved_text(server, notebook_path, 0), timeout=20
+    )
     page.close()
 
     _wait_for_condition(
