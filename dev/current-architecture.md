@@ -46,6 +46,14 @@ Jupyter shared document + kernel/session primitives
 - starts and stops of one notebook's runtime hold one lock, and so does opening its
   shared document (the same lock Jupyter's websocket handler takes), so
   simultaneous first requests share one kernel and one document
+- Jupyter drops a shared document a minute after its last tab closes, but not while
+  nbmodel has an unfinished run for it, whoever started it, or a save is unfinished;
+  the drop is retried, so the document is still released once the run ends. Jupyter
+  counts only tabs, so a running cell would go on writing to a document nobody reads,
+  and a queued one would find none. `document_cleanup.py` counts runs in nbmodel's
+  `ExecutionStack.put`, which every notebook run goes through, and refuses the drop
+  in `delete_room`, which Jupyter calls under the room's lock. Hypernote takes the
+  same lock to open a document, so no run can start in between
 - queued jobs remain strongly owned by the execution orchestrator until they
   finish, and extension shutdown drains them before runtime cleanup
 - interrupt and stdin require an existing live runtime; control operations do

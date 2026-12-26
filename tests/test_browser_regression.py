@@ -8,9 +8,11 @@ import urllib.parse
 
 import httpx
 import pytest
+from click.testing import CliRunner
 from playwright.sync_api import sync_playwright
 
 import hypernote
+from hypernote.cli.main import cli
 from tests.conftest import LiveServer
 from tests.helpers import (
     assert_markers_in_order,
@@ -418,6 +420,128 @@ def test_lab_restart_button_lets_subsequent_cells_run(page, live_server: LiveSer
         text = output.get("text", "")
         chunks.append(text if isinstance(text, str) else "".join(text))
     assert "after-restart" in "".join(chunks)
+
+
+LONG_RUN_MARKERS = ["long-run-1", "long-run-2", "long-run-3", "long-run-4"]
+
+
+def _open_notebook_with_a_long_cell(page, server: LiveServer, *more_cells: dict) -> str:
+    notebook_path = unique_notebook_path("hypernote-browser-closed-tab")
+    long_source = streaming_cell_source(
+        cell_label="outlives-its-tab", markers=LONG_RUN_MARKERS, delay_seconds=2.0
+    )
+    with httpx.Client(
+        base_url=server.base_url, headers=auth_headers(server.token), timeout=30
+    ) as client:
+        create_notebook_sync(client, notebook_path, code_cell("long", long_source), *more_cells)
+    page.goto(
+        build_lab_url(
+            server.base_url, notebook_path, unique_workspace("closed-tab"), server.token
+        ),
+        wait_until="domcontentloaded",
+    )
+    page.wait_for_selector(".jp-Notebook", state="visible", timeout=30000)
+    _wait_for_cell(page, "outlives-its-tab")
+    return notebook_path
+
+
+def _exec(server: LiveServer, notebook_path: str, *options: str) -> dict:
+    result = CliRunner().invoke(
+        cli,
+        ["--server", server.base_url, "--token", server.token]
+        + ["exec", notebook_path, "long", "--json", *options],
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)
+
+
+def _saved_cell(server: LiveServer, notebook_path: str, index: int) -> dict:
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return json.loads((server.root_dir / notebook_path).read_text())["cells"][index]
+        except json.JSONDecodeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _saved_text(server: LiveServer, notebook_path: str, index: int) -> str:
+    outputs = _saved_cell(server, notebook_path, index)["outputs"]
+    return "".join("".join(output["text"]) for output in outputs)
+
+
+def _document_was_dropped(server: LiveServer, notebook_path: str) -> bool:
+    log = (server.root_dir / "jupyter.log").read_text(errors="ignore")
+    return any("Deleting file" in line and notebook_path in line for line in log.splitlines())
+
+
+@pytest.mark.parametrize("tab_closes", ["during the run", "before the run"])
+def test_exec_keeps_its_output_after_the_last_tab_closes(
+    page, quick_cleanup_server: LiveServer, tab_closes
+):
+    server = quick_cleanup_server
+    notebook_path = _open_notebook_with_a_long_cell(page, server)
+
+    if tab_closes == "before the run":
+        page.close()
+        _exec(server, notebook_path)
+    else:
+        job_id = _exec(server, notebook_path, "--no-wait")["job"]["id"]
+        cell = _wait_for_cell(page, "outlives-its-tab")
+        _wait_for_condition(lambda: LONG_RUN_MARKERS[0] in _cell_text(cell), timeout=20)
+        page.close()
+        with httpx.Client(
+            base_url=server.base_url, headers=auth_headers(server.token), timeout=30
+        ) as client:
+            _wait_for_condition(
+                lambda: client.get(f"/hypernote/api/jobs/{job_id}").json()["status"]
+                == "succeeded",
+                timeout=30,
+            )
+
+    assert_markers_in_order(_saved_text(server, notebook_path, 0), LONG_RUN_MARKERS)
+    assert _saved_cell(server, notebook_path, 0)["execution_count"] == 1
+    _wait_for_condition(lambda: _document_was_dropped(server, notebook_path), timeout=10)
+
+
+def test_a_persons_cells_keep_their_output_after_the_last_tab_closes(
+    page, quick_cleanup_server: LiveServer
+):
+    server = quick_cleanup_server
+    notebook_path = _open_notebook_with_a_long_cell(
+        page,
+        server,
+        code_cell("queued", "print('queued-cell', 6 * 7)"),
+        code_cell("warm-up", "1"),
+    )
+    nb = hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+    assert nb.cells["warm-up"].run().wait(timeout=30).status.value == "succeeded"
+    cell = _wait_for_cell(page, "outlives-its-tab")
+    cell.locator(".cm-content").click()
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.press("Shift+Enter")
+    _wait_for_condition(
+        lambda: LONG_RUN_MARKERS[0] in _saved_text(server, notebook_path, 0), timeout=20
+    )
+    page.close()
+
+    _wait_for_condition(
+        lambda: "queued-cell 42" in _saved_text(server, notebook_path, 1), timeout=20
+    )
+    assert_markers_in_order(_saved_text(server, notebook_path, 0), LONG_RUN_MARKERS)
+    _wait_for_condition(lambda: _document_was_dropped(server, notebook_path), timeout=10)
+
+
+def test_an_unused_document_is_dropped_after_the_last_tab_closes(
+    page, quick_cleanup_server: LiveServer
+):
+    notebook_path = _open_notebook_with_a_long_cell(page, quick_cleanup_server)
+    assert not _document_was_dropped(quick_cleanup_server, notebook_path)
+    page.close()
+    _wait_for_condition(
+        lambda: _document_was_dropped(quick_cleanup_server, notebook_path), timeout=10
+    )
 
 
 def _wait_for_cell(page, cell_label: str):

@@ -6,6 +6,8 @@ import os
 import socket
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,9 +35,8 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-@pytest.fixture(scope="session")
-def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
-    root_dir = tmp_path_factory.mktemp("jupyter-root")
+@contextmanager
+def _running_server(root_dir: Path, *options: str) -> Iterator[LiveServer]:
     log_path = root_dir / "jupyter.log"
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -47,6 +48,7 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
         token="",
         no_browser=True,
     )
+    cmd.extend(options)
     env = os.environ.copy()
     process = subprocess.Popen(
         cmd,
@@ -109,10 +111,27 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
             process.wait(timeout=15)
 
 
+@pytest.fixture(scope="session")
+def live_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServer]:
+    with _running_server(tmp_path_factory.mktemp("jupyter-root")) as server:
+        yield server
+
+
+@pytest.fixture(scope="session")
+def quick_cleanup_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServer]:
+    """A server that drops a document 2 seconds, not 60, after its last tab closes."""
+    with _running_server(
+        tmp_path_factory.mktemp("quick-cleanup-root"),
+        "--YDocExtension.document_cleanup_delay=2",
+    ) as server:
+        yield server
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item):
     report = yield
-    server = getattr(item, "funcargs", {}).get("live_server")
+    funcargs = getattr(item, "funcargs", {})
+    server = funcargs.get("quick_cleanup_server") or funcargs.get("live_server")
     if report.failed and server is not None:
         log = (server.root_dir / "jupyter.log").read_text(errors="ignore")
         report.sections.append(("Jupyter server log", log[-6000:]))

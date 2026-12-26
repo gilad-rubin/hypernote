@@ -10,6 +10,7 @@ from tornado.routing import URLSpec
 from hypernote.actor_ledger import MemoryLedger
 from hypernote.execution_orchestrator import ExecutionOrchestrator, SharedNotebookAccessor
 from hypernote.runtime_manager import RuntimeManager, RuntimePolicy
+from hypernote.server.document_cleanup import keep_documents_in_use
 from hypernote.server.handlers import (
     CellAttributionHandler,
     ExecuteHandler,
@@ -47,9 +48,13 @@ class HypernoteExtension(ExtensionApp):
         self._init_event: asyncio.Event | None = None
         self._init_error: BaseException | None = None
 
-    async def start_extension(self) -> None:
-        """Validate the pinned nbmodel contract during extension startup."""
-        self._execution_stack()
+    async def _start_jupyter_server_extension(self, serverapp) -> None:
+        """Validate the pinned nbmodel contract and keep documents alive during runs."""
+        execution_stack = self._execution_stack()
+        ydoc_ext = _get_extension_instance(serverapp, YDOC_EXTENSION_NAME)
+        keep_documents_in_use(
+            execution_stack, ydoc_ext.ywebsocket_server, self.settings["kernel_manager"]
+        )
 
     def _execution_stack(self):
         nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)

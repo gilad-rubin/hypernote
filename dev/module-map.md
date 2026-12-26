@@ -18,6 +18,8 @@
   - Jupyter server extension wiring
 - [src/hypernote/server/subshell.py](../src/hypernote/server/subshell.py)
   - subshell-aware execute, interrupt, and restart helpers
+- [src/hypernote/server/document_cleanup.py](../src/hypernote/server/document_cleanup.py)
+  - keeps Jupyter from dropping a shared document that a run still writes to
 - [src/hypernote/actor_ledger.py](../src/hypernote/actor_ledger.py)
   - actor attribution
 
