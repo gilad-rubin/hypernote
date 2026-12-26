@@ -57,7 +57,7 @@ PY
 uv lock
 ```
 
-The workflow's manual recovery path runs on `ubuntu-latest` and uses GNU
+The workflow's manual recovery path runs on `ubuntu-24.04` and uses GNU
 `sed -i -E` inline; this Python heredoc is the same edit but works the
 same way on macOS and Linux without remembering which `sed` is installed.
 Either way, the only change to `pyproject.toml` is the top-level
