@@ -221,6 +221,66 @@ async def test_interrupt_subshell_terminates_busy_cell(kernel_client):
     )
 
 
+async def _run_in_subshell(client, code: str, timeout: float = 5.0) -> dict:
+    msg_id = client.execute(code, allow_stdin=False)
+    return await _read_until_parent(client.shell_channel, msg_id, timeout=timeout)
+
+
+async def _wait_for_stream(client, parent_msg_id: str, timeout: float = 5.0) -> None:
+    async def read() -> None:
+        while True:
+            msg = await client.iopub_channel.get_msg(timeout=timeout)
+            if msg["msg_type"] == "stream" and msg["parent_header"].get("msg_id") == parent_msg_id:
+                return
+
+    await asyncio.wait_for(read(), timeout=timeout)
+
+
+async def test_interrupt_leaves_an_idle_subshell_usable(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    assert (await _run_in_subshell(kernel_client, "value = 1"))["content"]["status"] == "ok"
+
+    snippet_id = interrupt_subshell(kernel_client, subshell_id)
+    await _read_until_parent(kernel_client.shell_channel, snippet_id, timeout=5.0)
+
+    reply = await _run_in_subshell(kernel_client, "assert value == 1")
+    assert reply["content"]["status"] == "ok"
+
+
+async def test_interrupt_stops_a_cell_that_is_awaiting(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    install_subshell_routing(kernel_client)
+    exec_msg_id = kernel_client.execute(
+        "import asyncio\nprint('started', flush=True)\nawait asyncio.sleep(20)",
+        allow_stdin=False,
+    )
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    interrupt_subshell(kernel_client, subshell_id)
+
+    reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=5.0)
+    assert reply["content"]["status"] == "error"
+    following = await _run_in_subshell(kernel_client, "pass")
+    assert following["content"]["status"] == "ok"
+
+
+async def test_interrupt_reaches_the_subshell_while_the_main_shell_is_busy(kernel_client):
+    subshell_id = await ensure_subshell(kernel_client)
+    main_shell_execute = kernel_client.execute
+    install_subshell_routing(kernel_client)
+    busy_loop = "import time\nprint('started', flush=True)\nfor _ in range(160): time.sleep(0.05)"
+    main_msg_id = main_shell_execute(busy_loop, allow_stdin=False)
+    await _wait_for_stream(kernel_client, main_msg_id)
+    exec_msg_id = kernel_client.execute(busy_loop, allow_stdin=False)
+    await _wait_for_stream(kernel_client, exec_msg_id)
+
+    interrupt_subshell(kernel_client, subshell_id)
+
+    reply = await _read_until_parent(kernel_client.shell_channel, exec_msg_id, timeout=3.0)
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
+
+
 def test_cleanup_after_restart_evicts_nbmodel_state():
     """After explicit restart, nbmodel's stale per-kernel state is cleared so
     the next execute rebuilds against the new kernel process.

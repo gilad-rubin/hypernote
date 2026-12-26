@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
+from jupyter_ydoc import YNotebook
 from pycrdt import Array, Doc, Map
 
 from hypernote import observation
 from hypernote.execution_orchestrator import SharedNotebookAccessor
 from hypernote.observation import hash_json, summarize_output
+from tests.helpers import code_cell
 
 
 class _ContentsWithStaleCell:
@@ -193,3 +197,130 @@ def test_rich_output_without_plain_text_uses_a_bounded_descriptor():
 
     assert summary["text"] == "<rich output: text/html>"
     assert summary["data_sizes"] == {"text/html": 100_000}
+
+
+class _ContentsWithoutWrites:
+    def get(self, notebook_id: str, *, content: bool = True) -> dict:  # noqa: ARG002
+        return {"path": notebook_id, "type": "notebook"}
+
+
+def _open_notebook(monkeypatch, *cell_ids: str, nbformat_minor: int = 5):
+    document = YNotebook()
+    document.set(
+        {
+            "cells": [code_cell(cell_id, f"source of {cell_id}") for cell_id in cell_ids],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": nbformat_minor,
+        }
+    )
+    accessor = SharedNotebookAccessor(object(), _ContentsWithoutWrites())
+
+    async def get_document_room(notebook_id: str):  # noqa: ANN202, ARG001
+        return SimpleNamespace(_document=document)
+
+    async def save_room(room) -> None:  # noqa: ANN001, ARG001
+        return None
+
+    monkeypatch.setattr(accessor, "get_document_room", get_document_room)
+    monkeypatch.setattr(accessor, "_save_room", save_room)
+    return accessor, document
+
+
+def _cell_sources(document: YNotebook) -> list[tuple[str, str]]:
+    return [(cell["id"], str(cell["source"])) for cell in document.ycells]
+
+
+@pytest.mark.parametrize("position", [{"after": "typo"}, {"before": "typo"}])
+async def test_move_to_a_missing_target_keeps_the_cell(monkeypatch, position):
+    accessor, document = _open_notebook(monkeypatch, "a", "b", "c")
+    before = _cell_sources(document)
+
+    with pytest.raises(ValueError, match="typo"):
+        await accessor.move_cell("demo.ipynb", "b", **position)
+
+    assert _cell_sources(document) == before
+
+
+@pytest.mark.parametrize("position", [{"after": "b"}, {"before": "b"}])
+async def test_move_relative_to_itself_leaves_the_order(monkeypatch, position):
+    accessor, document = _open_notebook(monkeypatch, "a", "b", "c")
+    before = _cell_sources(document)
+
+    moved = await accessor.move_cell("demo.ipynb", "b", **position)
+
+    assert moved["id"] == "b"
+    assert _cell_sources(document) == before
+
+
+async def test_move_keeps_every_cell_when_the_format_hides_cell_ids(monkeypatch):
+    accessor, document = _open_notebook(monkeypatch, "a", "b", "c", nbformat_minor=4)
+
+    with contextlib.suppress(ValueError):
+        await accessor.move_cell("demo.ipynb", "a", after="b")
+
+    assert sorted(_cell_sources(document)) == [
+        ("a", "source of a"),
+        ("b", "source of b"),
+        ("c", "source of c"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cell_id", "position", "expected"),
+    [
+        ("a", {"after": "c"}, "bcda"),
+        ("a", {"before": "c"}, "bacd"),
+        ("d", {"after": "a"}, "adbc"),
+        ("d", {"before": "a"}, "dabc"),
+        ("b", {"after": "a"}, "abcd"),
+        ("b", {}, "acdb"),
+    ],
+)
+async def test_move_puts_the_cell_next_to_its_target(monkeypatch, cell_id, position, expected):
+    accessor, document = _open_notebook(monkeypatch, "a", "b", "c", "d")
+
+    await accessor.move_cell("demo.ipynb", cell_id, **position)
+
+    assert _cell_sources(document) == [(name, f"source of {name}") for name in expected]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda accessor: accessor.replace_cell_source("demo.ipynb", "typo", "new"),
+        lambda accessor: accessor.delete_cell("demo.ipynb", "typo"),
+        lambda accessor: accessor.clear_outputs("demo.ipynb", "typo"),
+        lambda accessor: accessor.insert_cell("demo.ipynb", code_cell("new", ""), after="typo"),
+    ],
+    ids=["replace", "delete", "clear-outputs", "insert"],
+)
+async def test_other_edits_with_a_missing_cell_change_nothing(monkeypatch, edit):
+    accessor, document = _open_notebook(monkeypatch, "a", "b")
+    before = _cell_sources(document)
+
+    with pytest.raises(ValueError, match="typo"):
+        await edit(accessor)
+
+    assert _cell_sources(document) == before
+
+
+@pytest.mark.parametrize("cell_type", ["code", "markdown"])
+async def test_insert_refuses_a_cell_id_already_in_use(monkeypatch, cell_type):
+    accessor, document = _open_notebook(monkeypatch, "a", "b")
+    before = _cell_sources(document)
+
+    with pytest.raises(ValueError, match="'a' already exists"):
+        await accessor.insert_cell(
+            "demo.ipynb", {**code_cell("a", "new source"), "cell_type": cell_type}
+        )
+
+    assert _cell_sources(document) == before
+
+
+async def test_create_refuses_a_notebook_that_repeats_a_cell_id(monkeypatch):
+    accessor, _ = _open_notebook(monkeypatch)
+    model = {"content": {"cells": [code_cell("a", "first"), code_cell("a", "second")]}}
+
+    with pytest.raises(ValueError, match="'a' already exists"):
+        await accessor.create_notebook("new.ipynb", model)

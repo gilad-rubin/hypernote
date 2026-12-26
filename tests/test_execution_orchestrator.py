@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from hypernote import execution_orchestrator
 from hypernote.actor_ledger import ActorType, JobAction, JobStatus, MemoryLedger
 from hypernote.execution_orchestrator import ExecutionOrchestrator
 from hypernote.runtime_manager import NotebookRoom, RuntimeState
@@ -15,6 +16,14 @@ class FakeRuntimeManager:
     def __init__(self, room: NotebookRoom | None) -> None:
         self.room = room
         self.ensure_calls = 0
+        self.kernel_exists = True
+        self.kernel_alive = True
+
+    def has_kernel(self, kernel_id: str) -> bool:  # noqa: ARG002
+        return self.kernel_exists
+
+    async def is_kernel_alive(self, kernel_id: str) -> bool:  # noqa: ARG002
+        return self.kernel_exists and self.kernel_alive
 
     async def ensure_room(self, notebook_id: str, kernel_name: str | None = None) -> NotebookRoom:
         self.ensure_calls += 1
@@ -42,6 +51,12 @@ class FakeRuntimeManager:
 
 
 class FakeNotebookAccessor:
+    def __init__(self) -> None:
+        self.kernel_deaths: list[tuple[str, str]] = []
+
+    async def record_kernel_death(self, notebook_id: str, cell_id: str, reason: str) -> None:
+        self.kernel_deaths.append((notebook_id, cell_id))
+
     async def get_kernelspec_name(self, notebook_id: str) -> str:  # noqa: ARG002
         return "python3"
 
@@ -250,3 +265,47 @@ async def test_stdin_rejects_a_replacement_runtime():
         await orchestrator.send_stdin(job.job_id, "hello", "agent-1", ActorType.AGENT)
 
     assert orchestrator._stack.input_calls == 0
+
+
+async def _run_job_on_a_silent_kernel(monkeypatch, **kernel):
+    monkeypatch.setattr(execution_orchestrator, "KERNEL_CHECK_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(execution_orchestrator, "DEAD_KERNEL_GRACE_SECONDS", 0.05, raising=False)
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    runtime_manager = FakeRuntimeManager(room)
+    ledger = MemoryLedger()
+    orchestrator = make_orchestrator(runtime_manager, ledger, NeverCompletesExecutionStack())
+    monkeypatch.setattr(orchestrator, "_ensure_kernel_client_ready", _ready)
+    job = await orchestrator.queue_execution(
+        "demo.ipynb", ["cell-a"], "agent-1", ActorType.AGENT
+    )
+    for name, value in kernel.items():
+        setattr(runtime_manager, name, value)
+    await asyncio.sleep(0.5)
+    finished = await ledger.get_job(job.job_id)
+    busy = room.job_lock.locked()
+    await orchestrator.shutdown()
+    return finished.status, busy, orchestrator.notebook_accessor.kernel_deaths
+
+
+@pytest.mark.parametrize(
+    "kernel", [{"kernel_exists": False}, {"kernel_alive": False}], ids=["removed", "not-restarted"]
+)
+async def test_job_fails_and_frees_the_notebook_when_its_kernel_is_gone(monkeypatch, kernel):
+    status, busy, deaths = await _run_job_on_a_silent_kernel(monkeypatch, **kernel)
+
+    assert status == JobStatus.FAILED
+    assert not busy
+    assert deaths == [("demo.ipynb", "cell-a")]
+
+
+async def test_job_keeps_running_while_its_kernel_is_alive(monkeypatch):
+    status, busy, deaths = await _run_job_on_a_silent_kernel(monkeypatch)
+
+    assert status == JobStatus.RUNNING
+    assert busy
+    assert deaths == []
