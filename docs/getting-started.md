@@ -160,6 +160,17 @@ uv run hypernote ix "$notebook_path" --cells-file tmp/cells.json --brief
 
 ## SDK happy path
 
+The CLI discovers the token that `setup serve` generated, but the SDK does not:
+without one, `connect` fails with `403`. Pass `token=` to `connect`, or set
+`HYPERNOTE_TOKEN`. When you export it before `setup serve`, the server, the CLI,
+and the SDK all use the same token:
+
+```bash
+export HYPERNOTE_TOKEN="$(uv run python -c 'import secrets; print(secrets.token_hex(16))')"
+```
+
+For a server that is already running, `uv run jupyter server list` shows its token.
+
 If you want an exactly empty notebook, create it first:
 
 ```bash
