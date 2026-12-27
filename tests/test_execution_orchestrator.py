@@ -316,6 +316,47 @@ async def test_job_keeps_running_while_its_kernel_is_alive(monkeypatch):
     assert deaths == []
 
 
+class ReplacedExecutionStack(FakeExecutionStack):
+    """A stack whose request is evicted while a Lab cell's worker takes its place."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.evicted = False
+        self._ExecutionStack__workers: dict[str, asyncio.Task] = {}
+
+    def get(self, kernel_id: str, request_uid: str) -> None:  # noqa: ARG002
+        if self.evicted:
+            raise ValueError("no such request")
+
+
+@pytest.mark.parametrize("kernel_exists", [True, False], ids=["restarted", "removed"])
+async def test_only_a_kernel_that_is_gone_ends_the_cells_of_others(monkeypatch, kernel_exists):
+    monkeypatch.setattr(execution_orchestrator, "KERNEL_CHECK_SECONDS", 0.01)
+    room = NotebookRoom(
+        room_id="room-1",
+        notebook_id="demo.ipynb",
+        kernel_id="kernel-1",
+        state=RuntimeState.LIVE_DETACHED,
+    )
+    runtime_manager = FakeRuntimeManager(room)
+    ledger = MemoryLedger()
+    stack = ReplacedExecutionStack()
+    orchestrator = make_orchestrator(runtime_manager, ledger, stack)
+    monkeypatch.setattr(orchestrator, "_ensure_kernel_client_ready", _ready)
+    job = await orchestrator.queue_execution("demo.ipynb", ["a"], "agent-1", ActorType.AGENT)
+    await asyncio.sleep(0.05)
+
+    lab_worker = asyncio.create_task(asyncio.sleep(60))
+    stack._ExecutionStack__workers["kernel-1"] = lab_worker
+    stack.evicted = kernel_exists
+    runtime_manager.kernel_exists = kernel_exists
+    await asyncio.sleep(0.4)
+
+    assert (await ledger.get_job(job.job_id)).status == JobStatus.FAILED
+    assert lab_worker.cancelled() is not kernel_exists
+    lab_worker.cancel()
+
+
 class EndedExecutionStack(FakeExecutionStack):
     def __init__(self, status: str, ename: str | None = None) -> None:
         super().__init__()

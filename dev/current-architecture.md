@@ -118,6 +118,27 @@ client only once the kernel answers: the kernel drops an `input()` question sent
 to a channel that is still connecting. Once the channels run, nbmodel's worker may
 be reading a Lab cell's replies from them, so nothing else reads them.
 
+A cell run from Lab needs the same wait. Lab posts it straight to nbmodel, whose
+worker opens a new client's channels and sends the cell in one step. The kernel drops
+what it prints before the output channel has connected, and nbmodel waits for ever
+when the message that ends the run is among it. So `connect_before_first_run` wraps
+`ExecutionStack._get_client`, which every nbmodel client comes from: a client's
+`execute_interactive` calls `connect_client` first. This covers the first run on a
+new kernel, after a restart and after an idle stop, and the cells queued behind it.
+
+- Each client has one connect task, which a Hypernote run and the Lab cells wait for
+  together. Only its success means connected. Running channels do not: an answer to
+  an `input()` from before a restart opens some of them on a new client.
+- A Hypernote job stops waiting after 30 seconds. The task goes on, and a Lab cell
+  waits for as long as the kernel process lives, as it did before, so a slow kernel
+  still runs it.
+- The client takes its kernel's current ports just before it connects, because a
+  kernel that dies early restarts on new ones.
+- When the task fails because the kernel is gone, it evicts the client like a
+  restart does, so the next cell gets a new client and worker. A restart cancels the
+  task, and whoever waits for it gets an error.
+- A gateway's client is left alone: nbmodel waits for its websocket itself.
+
 ### 2. Subshell-aware interrupt (so the Stop button works)
 
 ipykernel 7.2's `interrupt_request` ignores the JEP 91 `subshell_id` and
@@ -162,14 +183,20 @@ nbmodel's worker waits on the kernel's sockets with no deadline, so its result
 never arrives once the process is gone. Each way to lose a kernel reaches
 `cleanup_after_restart`, and `ExecutionOrchestrator._poll_request` ends the job:
 
-- **Crash with autorestart (the default).** The autorestarter callback evicts
-  the state. The next queued job waits for the new process before it builds a
-  client, because a kernel that dies early restarts on new ports.
+- **Crash with autorestart (the default).** The autorestarter callback, which
+  every nbmodel client gets when it is created, evicts the state. The next queued
+  job waits for the new process before it builds a client, because a kernel that
+  dies early restarts on new ports.
 - **Restart from Lab.** The route override below evicts the state.
 - **Shutdown, or too many failed restarts.** The kernel leaves the kernel
   manager, which the poll loop checks every second.
 - **Crash without autorestart.** The poll loop gives up once the process has
   been dead for 10 seconds, long enough not to mistake a restart for a death.
+
+The state belongs to everyone who uses the kernel, so only a kernel that is gone
+evicts it, and only once. A job that gives up on a slow kernel, or finds its request
+already evicted by a crash or a restart, leaves it alone: Lab cells may be waiting
+in it.
 
 Explicit restart via `POST /api/kernels/{id}/restart` does NOT fire the
 autorestarter callbacks, so Hypernote's `subshell_id` cache and nbmodel's
@@ -177,8 +204,10 @@ autorestarter callbacks, so Hypernote's `subshell_id` cache and nbmodel's
 Hypernote's extension also overrides the restart route. After the kernel
 restart succeeds, `cleanup_after_restart` cancels nbmodel's worker task,
 stops channels on the cached client, and evicts the per-kernel entries
-from nbmodel's caches. The next execute through the orchestrator builds a
-fresh client and a fresh subshell against the new kernel process.
+from nbmodel's caches. The next execute builds a fresh client, and through the
+orchestrator a fresh subshell, against the new kernel process. Both route
+overrides are installed when the server starts, not with the first Hypernote
+request, because a person may use only Lab.
 
 See [src/hypernote/server/subshell.py](../src/hypernote/server/subshell.py)
 and [src/hypernote/server/handlers.py](../src/hypernote/server/handlers.py)

@@ -37,7 +37,6 @@ from hypernote.server.subshell import (
     ensure_subshell,
     install_subshell_routing,
     interrupt_subshell,
-    register_restart_hook,
 )
 
 logger = logging.getLogger(__name__)
@@ -476,7 +475,6 @@ class ExecutionOrchestrator:
                             job.job_id,
                         )
                     except KernelDiedError as exc:
-                        cleanup_after_restart(self._stack, kernel_id)
                         await self._notebook.record_kernel_death(
                             job.notebook_id, cell_id, str(exc)
                         )
@@ -556,8 +554,10 @@ class ExecutionOrchestrator:
                 if await self._runtime_mgr.is_kernel_alive(kernel_id):
                     last_alive = now
                 elif not self._runtime_mgr.has_kernel(kernel_id):
+                    cleanup_after_restart(self._stack, kernel_id)
                     raise KernelDiedError("The kernel was shut down before this cell finished.")
                 elif now - last_alive >= DEAD_KERNEL_GRACE_SECONDS:
+                    cleanup_after_restart(self._stack, kernel_id)
                     raise KernelDiedError("The kernel died before this cell finished.")
 
             if input_request is None:
@@ -687,21 +687,13 @@ class ExecutionOrchestrator:
 
         await self._wait_for_kernel_process(kernel_id)
         client = get_client(kernel_id)
-        # Running channels already reached the kernel. nbmodel's worker may be reading
-        # a Lab cell's replies from them, and would miss any that were read here.
-        if not client.channels_running:
-            try:
-                await connect_client(client, KERNEL_READY_TIMEOUT_SECONDS)
-            except RuntimeError:
-                cleanup_after_restart(self._stack, kernel_id)
-                raise
+        await connect_client(client, kernel_id, self._stack, KERNEL_READY_TIMEOUT_SECONDS)
 
         # Route Hypernote-driven execute_requests through a kernel subshell so
         # the kernel's main shell stays free for concurrent clients (e.g. a
         # JupyterLab tab opened mid-run sending kernel_info_request).
         subshell_id = await ensure_subshell(client)
         install_subshell_routing(client)
-        register_restart_hook(self._runtime_mgr.kernel_manager, kernel_id, client, self._stack)
         if subshell_id is None:
             logger.debug(
                 "kernel %s does not support subshells; falling back to main shell. "
