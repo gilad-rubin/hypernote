@@ -19,7 +19,7 @@ Hypernote CLI requires two things:
    If `uv run hypernote setup doctor` fails because the command is missing,
    install it first:
    ```bash
-   uv add hypernote --dev
+   uv add --dev hypernote
    ```
 
 2. **A running Hypernote-enabled JupyterLab server.**

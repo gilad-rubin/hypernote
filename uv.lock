@@ -542,7 +542,7 @@ requires-dist = [
     { name = "jupyter-core", specifier = ">=5.1" },
     { name = "jupyter-docprovider", specifier = ">=2.0" },
     { name = "jupyter-server", specifier = ">=2.16" },
-    { name = "jupyter-server-nbmodel", specifier = "==0.1.1a4" },
+    { name = "jupyter-server-nbmodel", specifier = "==0.1.2" },
     { name = "jupyter-server-ydoc", specifier = ">=1.0,<2.4" },
     { name = "jupyterlab", specifier = ">=4.0" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.40" },
@@ -893,15 +893,14 @@ wheels = [
 
 [[package]]
 name = "jupyter-server-nbmodel"
-version = "0.1.1a4"
+version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jupyter-client" },
     { name = "jupyter-server" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0a/2a/1d13aa10cd573f6b823acc833f6f4cf6d1c2bd3b201f066496b78f964ed6/jupyter_server_nbmodel-0.1.1a4.tar.gz", hash = "sha256:ee072daa1e6b09db53f20e8f2d180d4f5e68dbff40003ad14dddfea8addf5cc3", size = 207265, upload-time = "2025-10-30T15:12:02.073Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/70/23edf6756dd2ae7c81ce5c2add66d986674d58072192152b80d417efbc4d/jupyter_server_nbmodel-0.1.1a4-py3-none-any.whl", hash = "sha256:f1c40906aaf98d6b66c3c9d5ebd6cad1b278d00c09d0a9227b0c15d972ec399a", size = 35316, upload-time = "2025-10-30T15:11:59.987Z" },
+    { url = "https://files.pythonhosted.org/packages/82/8e/598047538a00a4608aa3a542ea09be65baf3bc16d2287006dc6323b829bc/jupyter_server_nbmodel-0.1.2-py3-none-any.whl", hash = "sha256:9984925ebed681e331cbb9fd8610a99a12e9c418ceb4f4a5b2458ac276e6074d", size = 67541, upload-time = "2026-07-22T17:46:59.175Z" },
 ]
 
 [[package]]

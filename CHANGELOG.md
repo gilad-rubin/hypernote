@@ -31,6 +31,9 @@ All notable changes to this project will be documented in this file.
   400 (`HypernoteError` in the SDK).
 - Hypernote requires `jupyter-server-ydoc` below 2.4, which moved the document
   locks Hypernote now shares with JupyterLab.
+- Hypernote requires the stable `jupyter-server-nbmodel` 0.1.2 instead of the
+  prerelease 0.1.1a4, so `uv add --dev hypernote` installs the latest Hypernote.
+  Before, `uv` could skip 0.6.0 for its prerelease requirement and install 0.5.0.
 - `nb.status()` and `nb.diff()` take `max_output_chars` and `full_source`, which set
   how much of each cell they read.
 - The package ships its MIT license and its type information (`py.typed`), and
