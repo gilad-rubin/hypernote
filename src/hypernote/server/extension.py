@@ -30,7 +30,7 @@ from hypernote.server.handlers import (
     SendStdinHandler,
     ServerDiagnosticsHandler,
 )
-from hypernote.server.subshell import validate_nbmodel_internals
+from hypernote.server.subshell import connect_before_first_run, validate_nbmodel_internals
 
 NBMODEL_EXTENSION_NAME = "jupyter_server_nbmodel"
 YDOC_EXTENSION_NAME = "jupyter_server_ydoc"
@@ -49,12 +49,17 @@ class HypernoteExtension(ExtensionApp):
         self._init_error: BaseException | None = None
 
     async def _start_jupyter_server_extension(self, serverapp) -> None:
-        """Validate the pinned nbmodel contract and keep documents alive during runs."""
+        """Validate the pinned nbmodel contract and prepare it for runs from any client."""
         execution_stack = self._execution_stack()
         ydoc_ext = _get_extension_instance(serverapp, YDOC_EXTENSION_NAME)
         keep_documents_in_use(
             execution_stack, ydoc_ext.ywebsocket_server, self.settings["kernel_manager"]
         )
+        connect_before_first_run(execution_stack, self.settings["kernel_manager"])
+        # Override Jupyter Server's default kernel-interrupt + restart routes before
+        # anyone can use them. Insert at index 0 of the wildcard router so our rule
+        # matches before the default handler.
+        self._install_interrupt_intercept()
 
     def _execution_stack(self):
         nbmodel_ext = _get_extension_instance(self.serverapp, NBMODEL_EXTENSION_NAME)
@@ -105,12 +110,6 @@ class HypernoteExtension(ExtensionApp):
                 notebook_accessor,
             )
             self.settings["hypernote_orchestrator"] = self._orchestrator
-
-            # Override Jupyter Server's default kernel-interrupt + restart
-            # routes so Lab's Stop / Restart buttons reach Hypernote-driven
-            # cells. Insert at index 0 of the wildcard router so our rule
-            # matches before the default handler.
-            self._install_interrupt_intercept()
         except Exception as exc:
             self._init_error = exc
             raise

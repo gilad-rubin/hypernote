@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A cell run in JupyterLab right after its kernel started or restarted keeps all its
+  output. Before, the first lines could be missing, or the cell could show nothing
+  and never finish.
+- JupyterLab's Restart, and the automatic restart after a crash, free a notebook whose
+  cell was running even if Hypernote never ran a cell in it. Before, later cells
+  could wait for ever.
+
 ## 0.7.0 - 2026-12-27
 
 ### Changed

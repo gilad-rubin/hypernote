@@ -118,6 +118,23 @@ client only once the kernel answers: the kernel drops an `input()` question sent
 to a channel that is still connecting. Once the channels run, nbmodel's worker may
 be reading a Lab cell's replies from them, so nothing else reads them.
 
+A cell run from Lab needs the same wait. Lab posts it straight to nbmodel, whose
+worker opens a new client's channels and sends the cell in one step. The kernel drops
+what it prints before the output channel has connected, and nbmodel waits for ever
+when the message that ends the run is among it. So `connect_before_first_run` wraps
+`ExecutionStack._get_client`, which every nbmodel client comes from: a client's
+`execute_interactive` calls `connect_client` first. This covers the first run on a
+new kernel, after a restart and after an idle stop, and the cells queued behind it.
+
+- One lock per client lets a Hypernote run and a Lab cell that start together
+  connect it once.
+- A Hypernote job gives up after 30 seconds. A Lab cell waits for as long as the
+  kernel process lives, as it did before, so a slow kernel still runs it.
+- The client takes its kernel's current ports just before it connects, because a
+  kernel that dies early restarts on new ones.
+- When the kernel is gone, the client is evicted like after a restart, so the next
+  cell gets a new client and worker.
+
 ### 2. Subshell-aware interrupt (so the Stop button works)
 
 ipykernel 7.2's `interrupt_request` ignores the JEP 91 `subshell_id` and
@@ -162,8 +179,8 @@ nbmodel's worker waits on the kernel's sockets with no deadline, so its result
 never arrives once the process is gone. Each way to lose a kernel reaches
 `cleanup_after_restart`, and `ExecutionOrchestrator._poll_request` ends the job:
 
-- **Crash with autorestart (the default).** The autorestarter callback evicts
-  the state. The next queued job waits for the new process before it builds a
+- **Crash with autorestart (the default).** The autorestarter callback, which
+  every nbmodel client gets when it is created, evicts the state. The next queued job waits for the new process before it builds a
   client, because a kernel that dies early restarts on new ports.
 - **Restart from Lab.** The route override below evicts the state.
 - **Shutdown, or too many failed restarts.** The kernel leaves the kernel
@@ -177,8 +194,10 @@ autorestarter callbacks, so Hypernote's `subshell_id` cache and nbmodel's
 Hypernote's extension also overrides the restart route. After the kernel
 restart succeeds, `cleanup_after_restart` cancels nbmodel's worker task,
 stops channels on the cached client, and evicts the per-kernel entries
-from nbmodel's caches. The next execute through the orchestrator builds a
-fresh client and a fresh subshell against the new kernel process.
+from nbmodel's caches. The next execute builds a fresh client, and through the
+orchestrator a fresh subshell, against the new kernel process. Both route
+overrides are installed when the server starts, not with the first Hypernote
+request, because a person may use only Lab.
 
 See [src/hypernote/server/subshell.py](../src/hypernote/server/subshell.py)
 and [src/hypernote/server/handlers.py](../src/hypernote/server/handlers.py)

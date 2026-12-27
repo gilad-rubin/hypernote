@@ -14,6 +14,9 @@ free to answer `kernel_info_request`, `comm_info_request`, etc. immediately.
 This module provides these operations against a `jupyter_client`
 `AsyncKernelClient`:
 
+* `connect_before_first_run(execution_stack, kernel_manager)` — makes every
+  client nbmodel creates call `connect_client` before it sends its first cell,
+  whoever runs it, and registers the restart hook below.
 * `connect_client(client, timeout)` — opens a new client's channels once the
   kernel answers, without waiting for the code another client runs on the main
   shell.
@@ -69,18 +72,22 @@ _INTERRUPT_SUBSHELL_ID_ATTR = "_hypernote_interrupt_subshell_id"
 _ROUTING_ATTR = "_hypernote_routing_installed"
 _RESTART_HOOK_ATTR = "_hypernote_restart_hook_installed"
 _ORIGINAL_EXECUTE_ATTR = "_hypernote_original_execute"
+_CONNECT_LOCK_ATTR = "_hypernote_connect_lock"
 _SUBSHELL_TIMEOUT_SECONDS = 5.0
 _INTERRUPT_WAIT_SECONDS = 2.0
+_PROCESS_TIMEOUT_SECONDS = 10.0
 
-# Name-mangled attributes Hypernote reaches into on jupyter_server_nbmodel's
-# ExecutionStack. Used by `cleanup_after_restart` and verified at extension
-# startup so a name change in nbmodel prevents an unsafe partial startup.
+# Private attributes Hypernote reaches into on jupyter_server_nbmodel's
+# ExecutionStack. Used by `cleanup_after_restart` and `connect_before_first_run`,
+# and verified at extension startup so a name change in nbmodel prevents an
+# unsafe partial startup.
 NBMODEL_PRIVATE_ATTRS: tuple[str, ...] = (
     "_ExecutionStack__kernel_clients",
     "_ExecutionStack__workers",
     "_ExecutionStack__tasks",
     "_ExecutionStack__execution_results",
     "_ExecutionStack__pending_inputs",
+    "_get_client",
 )
 
 
@@ -102,7 +109,38 @@ def validate_nbmodel_internals(execution_stack: Any) -> None:
         )
 
 
-async def connect_client(client: Any, timeout: float) -> None:
+def connect_before_first_run(execution_stack: Any, kernel_manager: Any) -> None:
+    """Make each client nbmodel creates reach its kernel before it sends a cell.
+
+    Why nbmodel needs this: ``dev/current-architecture.md``."""
+    get_client = execution_stack._get_client  # noqa: SLF001 - checked at startup
+
+    def get_connecting_client(kernel_id: str) -> Any:
+        client = get_client(kernel_id)
+        if not hasattr(client, _CONNECT_LOCK_ATTR):
+            client._hypernote_connect_lock = asyncio.Lock()  # noqa: SLF001
+            _connect_on_execute(client, kernel_id, execution_stack)
+            register_restart_hook(kernel_manager, kernel_id, client, execution_stack)
+        return client
+
+    execution_stack._get_client = get_connecting_client  # noqa: SLF001
+
+
+def _connect_on_execute(client: Any, kernel_id: str, execution_stack: Any) -> None:
+    execute_interactive = client.execute_interactive
+
+    async def execute_once_connected(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            await connect_client(client)
+        except RuntimeError:
+            cleanup_after_restart(execution_stack, kernel_id)
+            raise
+        return await execute_interactive(*args, **kwargs)
+
+    client.execute_interactive = execute_once_connected
+
+
+async def connect_client(client: Any, timeout: float | None = None) -> None:
     """Open a new client's channels once the kernel answers, and wait for its output.
 
     A channel opened before the kernel listens connects late, and the kernel drops
@@ -114,12 +152,35 @@ async def connect_client(client: Any, timeout: float) -> None:
     their own connection, because nbmodel does not send an answer to ``input()``
     while the client has an unread reply.
     """
+    try:
+        async with asyncio.timeout(timeout), client._hypernote_connect_lock:  # noqa: SLF001
+            # nbmodel's worker may be reading a cell's replies from running channels,
+            # and would miss any that were read here.
+            if not client.channels_running:
+                await _wait_for_process(client)
+                await _open_channels(client)
+    except TimeoutError as exc:
+        raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.") from exc
+
+
+async def _wait_for_process(client: Any) -> None:
+    """Wait out an autorestart, which may give the new process new ports."""
+    deadline = time.monotonic() + _PROCESS_TIMEOUT_SECONDS
+    while not await client.is_alive():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The kernel is not running.")
+        await asyncio.sleep(0.1)
+    for name, value in client.parent.get_connection_info().items():
+        if name.endswith("_port"):
+            setattr(client, name, value)
+
+
+async def _open_channels(client: Any) -> None:
     connection = _open_connection(client)
     channels = (connection.control_channel, connection.shell_channel)
-    deadline = time.monotonic() + timeout
     opened = False
     try:
-        while time.monotonic() < deadline:
+        while True:
             for channel in channels:
                 channel.send(connection.session.msg("kernel_info_request", {}))
             reply = await _first_reply(channels)
@@ -132,13 +193,10 @@ async def connect_client(client: Any, timeout: float) -> None:
                     return
                 except queue.Empty:
                     continue
-            elif client.channels_running:
-                return
             else:
                 client._handle_kernel_info_reply(reply)  # noqa: SLF001 - sets the protocol version
                 client.start_channels()
                 opened = True
-        raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.")
     finally:
         for channel in channels:
             channel.stop()
@@ -441,7 +499,7 @@ def register_restart_hook(
         # callbacks. The explicit-restart route override still gives us
         # cleanup; the autorestarter case just becomes a no-op for that
         # deployment. Skip silently rather than raising AttributeError
-        # from inside _ensure_kernel_client_ready.
+        # from inside nbmodel's _get_client.
         logger.debug(
             "kernel_manager %r has no add_restart_callback; "
             "skipping Hypernote autorestart hook for kernel %s",

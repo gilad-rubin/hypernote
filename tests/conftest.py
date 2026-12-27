@@ -36,7 +36,9 @@ def _free_port() -> int:
 
 
 @contextmanager
-def _running_server(root_dir: Path, *options: str) -> Iterator[LiveServer]:
+def _running_server(
+    root_dir: Path, *options: str, ready_path: str = "/hypernote/api/jobs"
+) -> Iterator[LiveServer]:
     log_path = root_dir / "jupyter.log"
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -50,6 +52,9 @@ def _running_server(root_dir: Path, *options: str) -> Iterator[LiveServer]:
     )
     cmd.extend(options)
     env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(Path(__file__).parents[1]), env.get("PYTHONPATH")))
+    )
     process = subprocess.Popen(
         cmd,
         cwd=str(root_dir),
@@ -85,7 +90,7 @@ def _running_server(root_dir: Path, *options: str) -> Iterator[LiveServer]:
                     continue
                 token = candidate
                 response = httpx.get(
-                    f"{base_url}/hypernote/api/jobs",
+                    f"{base_url}{ready_path}",
                     headers=auth_headers(token),
                     timeout=1,
                 )
@@ -127,11 +132,24 @@ def quick_cleanup_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[L
         yield server
 
 
+@pytest.fixture(scope="session")
+def late_output_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServer]:
+    """A server whose kernel clients hear output late, and that nobody used Hypernote on."""
+    with _running_server(
+        tmp_path_factory.mktemp("late-output-root"),
+        "--AsyncMappingKernelManager.kernel_manager_class=tests.late_output.LateOutputKernelManager",
+        ready_path="/api/status",
+    ) as server:
+        yield server
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item):
     report = yield
     funcargs = getattr(item, "funcargs", {})
-    server = funcargs.get("quick_cleanup_server") or funcargs.get("live_server")
+    server = next(
+        (value for value in funcargs.values() if isinstance(value, LiveServer)), None
+    )
     if report.failed and server is not None:
         log = (server.root_dir / "jupyter.log").read_text(errors="ignore")
         report.sections.append(("Jupyter server log", log[-6000:]))

@@ -8,6 +8,7 @@ import time
 import urllib.parse
 from contextlib import asynccontextmanager
 
+import httpx
 import nbformat
 import pytest
 from click.testing import CliRunner
@@ -18,6 +19,7 @@ from hypernote import ChangeKind, HypernoteError
 from hypernote.cli.main import cli
 from tests.conftest import LiveServer
 from tests.helpers import (
+    auth_headers,
     await_job,
     code_cell,
     collect_stream_text,
@@ -406,6 +408,32 @@ async def _wait_for_cell_output(hypernote_api, notebook: str, cell_id: str) -> N
             return
         await asyncio.sleep(0.1)
     raise TimeoutError(f"{cell_id} produced no output")
+
+
+async def _start_kernel(api: httpx.AsyncClient) -> str:
+    response = await api.post("/api/kernels", json={"name": "python3"})
+    response.raise_for_status()
+    return response.json()["id"]
+
+
+async def _run_in_lab(api: httpx.AsyncClient, kernel_id: str, code: str) -> str:
+    response = await api.post(f"/api/kernels/{kernel_id}/execute", json={"code": code})
+    response.raise_for_status()
+    return response.headers["Location"]
+
+
+async def _lab_result(api: httpx.AsyncClient, request: str, timeout: float) -> httpx.Response:
+    deadline = time.monotonic() + timeout
+    while (result := await api.get(request)).status_code == 202:
+        assert time.monotonic() < deadline, "the Lab cell never got its result"
+        await asyncio.sleep(0.25)
+    return result
+
+
+async def _lab_output(api: httpx.AsyncClient, request: str) -> list[str]:
+    result = await _lab_result(api, request, timeout=30)
+    result.raise_for_status()
+    return collect_stream_text(json.loads(result.json()["outputs"])).split()
 
 
 @asynccontextmanager
@@ -869,23 +897,82 @@ async def test_queued_run_leaves_a_lab_cells_replies_alone(
     else:
         (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
     kernel_id = await _kernel_id(hypernote_api, notebook)
-    response = await jupyter_api.post(
-        f"/api/kernels/{kernel_id}/execute",
-        json={
-            "code": "import time\ntime.sleep(0.5)\n"
-            "for n in range(40): print(n, flush=True); time.sleep(0.1)"
-        },
+    request = await _run_in_lab(
+        jupyter_api,
+        kernel_id,
+        "import time\ntime.sleep(0.5)\n"
+        "for n in range(40): print(n, flush=True); time.sleep(0.1)",
     )
-    response.raise_for_status()
-    request = response.headers["Location"]
     await asyncio.sleep(1)
 
     job = await _execute(hypernote_api, notebook, "quick")
 
-    deadline = time.monotonic() + 15
-    while (result := await jupyter_api.get(request)).status_code == 202:
-        assert time.monotonic() < deadline, "the Lab cell never got its result"
-        await asyncio.sleep(0.25)
-    printed = collect_stream_text(json.loads(result.json()["outputs"]))
-    assert printed.split() == [str(n) for n in range(40)]
+    assert await _lab_output(jupyter_api, request) == [str(n) for n in range(40)]
     assert await _final_status(hypernote_api, job, timeout=15) == "succeeded"
+
+
+@pytest.fixture
+async def late_output_api(late_output_server: LiveServer):
+    async with httpx.AsyncClient(
+        base_url=late_output_server.base_url,
+        headers=auth_headers(late_output_server.token),
+        timeout=30,
+    ) as client:
+        yield client
+
+
+async def test_first_lab_runs_on_a_new_kernel_keep_their_output(late_output_api):
+    kernel_id = await _start_kernel(late_output_api)
+
+    requests = [
+        await _run_in_lab(late_output_api, kernel_id, f"print('{name}-1')\nprint('{name}-2')")
+        for name in ("first", "queued", "last")
+    ]
+
+    printed = [await _lab_output(late_output_api, request) for request in requests]
+    assert printed == [[f"{name}-1", f"{name}-2"] for name in ("first", "queued", "last")]
+
+
+@pytest.mark.parametrize("ending", ["restart", "crash"])
+async def test_first_lab_runs_after_a_kernel_is_replaced_keep_their_output(
+    late_output_api, ending
+):
+    kernel_id = await _start_kernel(late_output_api)
+    code = "import os; os._exit(1)" if ending == "crash" else TEN_SECOND_LOOP
+    ended = await _run_in_lab(late_output_api, kernel_id, code)
+    if ending == "restart":
+        await asyncio.sleep(5)
+        restart = await late_output_api.post(f"/api/kernels/{kernel_id}/restart")
+        restart.raise_for_status()
+    result = await _lab_result(late_output_api, ended, timeout=20)
+    assert result.status_code == 404
+
+    requests = [
+        await _run_in_lab(late_output_api, kernel_id, f"print('{name}-1')\nprint('{name}-2')")
+        for name in ("recovered", "queued")
+    ]
+
+    printed = [await _lab_output(late_output_api, request) for request in requests]
+    assert printed == [["recovered-1", "recovered-2"], ["queued-1", "queued-2"]]
+
+
+async def test_first_lab_and_hypernote_runs_that_start_together_keep_their_output(
+    hypernote_api, jupyter_api
+):
+    async def first_runs(number: int) -> list[str]:
+        _, notebook = await _notebook_with(
+            jupyter_api, f"hypernote-first-lab-{number}", quick="print(1)"
+        )
+        (await hypernote_api.post(f"{notebook}/runtime/open", json={})).raise_for_status()
+        kernel_id = await _kernel_id(hypernote_api, notebook)
+        request, job = await asyncio.gather(
+            _run_in_lab(jupyter_api, kernel_id, "print('lab-1')\nprint('lab-2')"),
+            _execute(hypernote_api, notebook, "quick"),
+        )
+        printed = await _lab_output(jupyter_api, request)
+        assert await _final_status(hypernote_api, job, timeout=30) == "succeeded"
+        (await hypernote_api.post(f"{notebook}/runtime/stop", json={})).raise_for_status()
+        return printed
+
+    printed = await asyncio.gather(*(first_runs(number) for number in range(6)))
+    assert printed == [["lab-1", "lab-2"]] * 6
