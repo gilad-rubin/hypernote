@@ -17,9 +17,9 @@ This module provides these operations against a `jupyter_client`
 * `connect_before_first_run(execution_stack, kernel_manager)` — makes every
   client nbmodel creates call `connect_client` before it sends its first cell,
   whoever runs it, and registers the restart hook below.
-* `connect_client(client, timeout)` — opens a new client's channels once the
-  kernel answers, without waiting for the code another client runs on the main
-  shell.
+* `connect_client(client, kernel_id, execution_stack, timeout)` — opens a new
+  client's channels once the kernel answers, without waiting for the code another
+  client runs on the main shell. All callers share one connect task per client.
 * `ensure_subshell(client)` — sends `create_subshell_request` on the kernel's
   control channel and caches the returned `subshell_id` on the client. The
   control channel is unblocked by an in-flight `execute_request`, so this
@@ -63,6 +63,7 @@ import time
 import uuid
 from typing import Any
 
+from jupyter_server.gateway.managers import GatewayKernelClient
 from jupyter_server_nbmodel.execution_stack import NO_RESULT
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,8 @@ _INTERRUPT_SUBSHELL_ID_ATTR = "_hypernote_interrupt_subshell_id"
 _ROUTING_ATTR = "_hypernote_routing_installed"
 _RESTART_HOOK_ATTR = "_hypernote_restart_hook_installed"
 _ORIGINAL_EXECUTE_ATTR = "_hypernote_original_execute"
-_CONNECT_LOCK_ATTR = "_hypernote_connect_lock"
+_CONNECT_ON_EXECUTE_ATTR = "_hypernote_connect_on_execute_installed"
+_CONNECT_TASK_ATTR = "_hypernote_connect_task"
 _SUBSHELL_TIMEOUT_SECONDS = 5.0
 _INTERRUPT_WAIT_SECONDS = 2.0
 _PROCESS_TIMEOUT_SECONDS = 10.0
@@ -117,8 +119,7 @@ def connect_before_first_run(execution_stack: Any, kernel_manager: Any) -> None:
 
     def get_connecting_client(kernel_id: str) -> Any:
         client = get_client(kernel_id)
-        if not hasattr(client, _CONNECT_LOCK_ATTR):
-            client._hypernote_connect_lock = asyncio.Lock()  # noqa: SLF001
+        if not hasattr(client, _CONNECT_ON_EXECUTE_ATTR):
             _connect_on_execute(client, kernel_id, execution_stack)
             register_restart_hook(kernel_manager, kernel_id, client, execution_stack)
         return client
@@ -130,17 +131,38 @@ def _connect_on_execute(client: Any, kernel_id: str, execution_stack: Any) -> No
     execute_interactive = client.execute_interactive
 
     async def execute_once_connected(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            await connect_client(client)
-        except RuntimeError:
-            cleanup_after_restart(execution_stack, kernel_id)
-            raise
+        await connect_client(client, kernel_id, execution_stack)
         return await execute_interactive(*args, **kwargs)
 
     client.execute_interactive = execute_once_connected
+    client._hypernote_connect_on_execute_installed = True  # noqa: SLF001
 
 
-async def connect_client(client: Any, timeout: float | None = None) -> None:
+async def connect_client(
+    client: Any, kernel_id: str, execution_stack: Any, timeout: float | None = None
+) -> None:
+    """Wait for the client's shared connect task, whose success means connected.
+
+    A caller that gives up leaves the task and the other callers waiting."""
+    task: asyncio.Task[None] | None = getattr(client, _CONNECT_TASK_ATTR, None)
+    if task is None:
+        task = asyncio.create_task(_open_channels(client))
+        client._hypernote_connect_task = task  # noqa: SLF001
+
+        def evict_if_failed(connecting: asyncio.Task[None]) -> None:
+            if not connecting.cancelled() and connecting.exception() is not None:
+                cleanup_after_restart(execution_stack, kernel_id)
+
+        task.add_done_callback(evict_if_failed)
+    await asyncio.wait({task}, timeout=timeout)
+    if not task.done():
+        raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.")
+    if task.cancelled():
+        raise RuntimeError("The kernel died or was restarted before it was ready.")
+    task.result()
+
+
+async def _open_channels(client: Any) -> None:
     """Open a new client's channels once the kernel answers, and wait for its output.
 
     A channel opened before the kernel listens connects late, and the kernel drops
@@ -152,30 +174,9 @@ async def connect_client(client: Any, timeout: float | None = None) -> None:
     their own connection, because nbmodel does not send an answer to ``input()``
     while the client has an unread reply.
     """
-    try:
-        async with asyncio.timeout(timeout), client._hypernote_connect_lock:  # noqa: SLF001
-            # nbmodel's worker may be reading a cell's replies from running channels,
-            # and would miss any that were read here.
-            if not client.channels_running:
-                await _wait_for_process(client)
-                await _open_channels(client)
-    except TimeoutError as exc:
-        raise RuntimeError(f"The kernel did not answer within {timeout:g} seconds.") from exc
-
-
-async def _wait_for_process(client: Any) -> None:
-    """Wait out an autorestart, which may give the new process new ports."""
-    deadline = time.monotonic() + _PROCESS_TIMEOUT_SECONDS
-    while not await client.is_alive():
-        if time.monotonic() >= deadline:
-            raise RuntimeError("The kernel is not running.")
-        await asyncio.sleep(0.1)
-    for name, value in client.parent.get_connection_info().items():
-        if name.endswith("_port"):
-            setattr(client, name, value)
-
-
-async def _open_channels(client: Any) -> None:
+    if isinstance(client, GatewayKernelClient):
+        return
+    await _wait_for_process(client)
     connection = _open_connection(client)
     channels = (connection.control_channel, connection.shell_channel)
     opened = False
@@ -200,6 +201,18 @@ async def _open_channels(client: Any) -> None:
     finally:
         for channel in channels:
             channel.stop()
+
+
+async def _wait_for_process(client: Any) -> None:
+    """Wait out an autorestart, which may give the new process new ports."""
+    deadline = time.monotonic() + _PROCESS_TIMEOUT_SECONDS
+    while not await client.is_alive():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The kernel is not running.")
+        await asyncio.sleep(0.1)
+    for name, value in client.parent.get_connection_info().items():
+        if name.endswith("_port"):
+            setattr(client, name, value)
 
 
 async def _first_reply(channels: tuple[Any, ...]) -> dict[str, Any] | None:
@@ -535,7 +548,9 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
     """Tear down nbmodel and Hypernote state for a kernel process that is gone.
 
     Called from the explicit-restart route override, from the autorestarter
-    callback, and when a job finds that its kernel died or was removed.
+    callback, when a job finds that its kernel died or was removed, and when a
+    client could not connect because its kernel is gone. Never because a caller
+    gave up waiting: the state is shared by everyone who uses the kernel.
 
     nbmodel keeps a kernel client and an asyncio worker task per kernel_id.
     After restart the old client's ZMQ channels point to the dead process and
@@ -544,7 +559,7 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
 
     We:
       1. Cancel and remove the worker task.
-      2. Stop channels on the cached client and remove it.
+      2. Cancel the cached client's connect task, stop its channels and remove it.
       3. Reset Hypernote's subshell-id cache on the (now removed) client so
          the next run builds a fresh subshell on the new kernel.
     """
@@ -561,6 +576,9 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
     if clients is not None:
         client = clients.pop(kernel_id, None)
         if client is not None:
+            connect_task = getattr(client, _CONNECT_TASK_ATTR, None)
+            if connect_task is not None:
+                connect_task.cancel()
             try:
                 client.stop_channels()
             except Exception:

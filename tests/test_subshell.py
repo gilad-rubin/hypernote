@@ -16,17 +16,25 @@ module exists.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import queue
+import signal
 import time
 from types import SimpleNamespace
-from typing import Callable
+from typing import Any, Callable
 
 import pytest
-from jupyter_client import AsyncKernelManager
+from jupyter_client import AsyncKernelManager, AsyncMultiKernelManager
+from jupyter_server_nbmodel.execution_stack import ExecutionStack
 
+from hypernote import execution_orchestrator
+from hypernote.execution_orchestrator import ExecutionOrchestrator
+from hypernote.runtime_manager import RuntimeManager
 from hypernote.server.subshell import (
     NBMODEL_PRIVATE_ATTRS,
     cleanup_after_restart,
+    connect_before_first_run,
     ensure_subshell,
     has_subshell,
     install_subshell_routing,
@@ -35,6 +43,8 @@ from hypernote.server.subshell import (
     reset_subshell_state,
     validate_nbmodel_internals,
 )
+from tests.helpers import collect_stream_text
+from tests.late_output import LateOutputClient
 
 
 async def _read_until_parent(channel, request_id: str, timeout: float):
@@ -420,3 +430,80 @@ async def test_restart_hook_evicts_the_dead_kernels_client(kernel_client):
 
     assert stack._ExecutionStack__kernel_clients == {}
     assert not has_subshell(kernel_client)
+
+
+@pytest.fixture
+async def new_kernel():
+    """A kernel that has only just started, with nbmodel and Hypernote both on it."""
+    manager = AsyncMultiKernelManager()
+    kernel_id = await manager.start_kernel(kernel_name="python3")
+    stack = ExecutionStack(manager, None)
+    connect_before_first_run(stack, manager)
+    orchestrator: Any = ExecutionOrchestrator(None, RuntimeManager(None, manager), stack, None)
+    try:
+        yield manager.get_kernel(kernel_id), kernel_id, stack, orchestrator
+    finally:
+        cleanup_after_restart(stack, kernel_id)
+        await manager.shutdown_all(now=True)
+
+
+async def _printed(stack, kernel_id: str, uid: str) -> list[str]:
+    deadline = time.monotonic() + 15
+    while (result := stack.get(kernel_id, uid)) is None:
+        assert time.monotonic() < deadline, "the Lab cell never got its result"
+        await asyncio.sleep(0.1)
+    return collect_stream_text(json.loads(result["outputs"])).split()
+
+
+@pytest.mark.parametrize("first", ["lab", "hypernote"])
+async def test_a_job_that_gives_up_on_a_slow_kernel_leaves_lab_cells_waiting(
+    new_kernel, monkeypatch, first
+):
+    kernel, kernel_id, stack, orchestrator = new_kernel
+    monkeypatch.setattr(execution_orchestrator, "KERNEL_READY_TIMEOUT_SECONDS", 2.0)
+    os.kill(kernel.provisioner.pid, signal.SIGSTOP)
+    if first == "hypernote":
+        job = asyncio.create_task(orchestrator._ensure_kernel_client_ready(kernel_id))
+        await asyncio.sleep(0.5)
+    cells = [stack.put(kernel_id, f"print('{n}-1')\nprint('{n}-2')") for n in ("a", "b")]
+    if first == "lab":
+        await asyncio.sleep(0.5)
+        job = asyncio.create_task(orchestrator._ensure_kernel_client_ready(kernel_id))
+
+    with pytest.raises(RuntimeError, match="did not answer within 2 seconds"):
+        await job
+    await asyncio.sleep(0.5)
+    os.kill(kernel.provisioner.pid, signal.SIGCONT)
+
+    printed = [await _printed(stack, kernel_id, uid) for uid in cells]
+    assert printed == [["a-1", "a-2"], ["b-1", "b-2"]]
+    await orchestrator._ensure_kernel_client_ready(kernel_id)
+
+
+async def test_first_cell_connects_when_an_old_answer_opened_the_channels(new_kernel):
+    kernel, kernel_id, stack, _orchestrator = new_kernel
+    kernel.client_factory = LateOutputClient
+    with pytest.raises(KeyError):
+        await stack.send_input(kernel_id, "an answer from before a restart")
+    assert stack._get_client(kernel_id).channels_running
+
+    cell = stack.put(kernel_id, "print('a-1')\nprint('a-2')")
+
+    assert await _printed(stack, kernel_id, cell) == ["a-1", "a-2"]
+
+
+async def test_a_restart_ends_every_wait_for_the_old_kernel(new_kernel):
+    kernel, kernel_id, stack, orchestrator = new_kernel
+    os.kill(kernel.provisioner.pid, signal.SIGSTOP)
+    before = asyncio.all_tasks()
+    stack.put(kernel_id, "print(1)")
+    job = asyncio.create_task(orchestrator._ensure_kernel_client_ready(kernel_id))
+    await asyncio.sleep(0.5)
+    waiting = asyncio.all_tasks() - before
+
+    cleanup_after_restart(stack, kernel_id)
+
+    _, pending = await asyncio.wait(waiting, timeout=3)
+    assert not pending
+    with pytest.raises(RuntimeError, match="died or was restarted"):
+        await job

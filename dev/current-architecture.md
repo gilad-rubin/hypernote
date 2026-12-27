@@ -126,14 +126,18 @@ when the message that ends the run is among it. So `connect_before_first_run` wr
 `execute_interactive` calls `connect_client` first. This covers the first run on a
 new kernel, after a restart and after an idle stop, and the cells queued behind it.
 
-- One lock per client lets a Hypernote run and a Lab cell that start together
-  connect it once.
-- A Hypernote job gives up after 30 seconds. A Lab cell waits for as long as the
-  kernel process lives, as it did before, so a slow kernel still runs it.
+- Each client has one connect task, which a Hypernote run and the Lab cells wait for
+  together. Only its success means connected. Running channels do not: an answer to
+  an `input()` from before a restart opens some of them on a new client.
+- A Hypernote job stops waiting after 30 seconds. The task goes on, and a Lab cell
+  waits for as long as the kernel process lives, as it did before, so a slow kernel
+  still runs it.
 - The client takes its kernel's current ports just before it connects, because a
   kernel that dies early restarts on new ones.
-- When the kernel is gone, the client is evicted like after a restart, so the next
-  cell gets a new client and worker.
+- When the task fails because the kernel is gone, it evicts the client like a
+  restart does, so the next cell gets a new client and worker. A restart cancels the
+  task, and whoever waits for it gets an error.
+- A gateway's client is left alone: nbmodel waits for its websocket itself.
 
 ### 2. Subshell-aware interrupt (so the Stop button works)
 
@@ -180,13 +184,19 @@ never arrives once the process is gone. Each way to lose a kernel reaches
 `cleanup_after_restart`, and `ExecutionOrchestrator._poll_request` ends the job:
 
 - **Crash with autorestart (the default).** The autorestarter callback, which
-  every nbmodel client gets when it is created, evicts the state. The next queued job waits for the new process before it builds a
-  client, because a kernel that dies early restarts on new ports.
+  every nbmodel client gets when it is created, evicts the state. The next queued
+  job waits for the new process before it builds a client, because a kernel that
+  dies early restarts on new ports.
 - **Restart from Lab.** The route override below evicts the state.
 - **Shutdown, or too many failed restarts.** The kernel leaves the kernel
   manager, which the poll loop checks every second.
 - **Crash without autorestart.** The poll loop gives up once the process has
   been dead for 10 seconds, long enough not to mistake a restart for a death.
+
+The state belongs to everyone who uses the kernel, so only a kernel that is gone
+evicts it, and only once. A job that gives up on a slow kernel, or finds its request
+already evicted by a crash or a restart, leaves it alone: Lab cells may be waiting
+in it.
 
 Explicit restart via `POST /api/kernels/{id}/restart` does NOT fire the
 autorestarter callbacks, so Hypernote's `subshell_id` cache and nbmodel's
