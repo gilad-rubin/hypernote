@@ -34,6 +34,9 @@ All notable changes to this project will be documented in this file.
 - Hypernote requires the stable `jupyter-server-nbmodel` 0.1.2 instead of the
   prerelease 0.1.1a4, so `uv add --dev hypernote` installs the latest Hypernote.
   Before, `uv` could skip 0.6.0 for its prerelease requirement and install 0.5.0.
+- Hypernote requires JupyterLab 4.6.1 or later. The JupyterLab extension in
+  `jupyter-server-nbmodel` 0.1.2 does not load on older ones, and notebooks do not
+  open in the browser without it.
 - `nb.status()` and `nb.diff()` take `max_output_chars` and `full_source`, which set
   how much of each cell they read.
 - The package ships its MIT license and its type information (`py.typed`), and
