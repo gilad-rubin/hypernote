@@ -9,14 +9,21 @@
 ## Quick start
 
 Run these commands in your own project, the one whose code and packages the
-notebooks should use. It needs Python 3.11 through 3.13 and a `pyproject.toml`;
-`uv init --python 3.13` makes one.
+notebooks should use. It needs Python 3.11 through 3.13 and a `pyproject.toml`.
+In an empty folder, make one first:
+
+```bash
+uv init --python 3.13
+```
 
 Install Hypernote as a development dependency:
 
 ```bash
-uv add hypernote --dev
+uv add --dev "hypernote>=0.6.0" "jupyter-server-nbmodel==0.1.1a4"
 ```
+
+Hypernote 0.6.0 requires that exact prerelease of `jupyter-server-nbmodel`; without
+naming it, `uv` before 0.12 skips prereleases and installs the older Hypernote 0.5.0.
 
 This also installs what Hypernote runs on: JupyterLab, shared-document support,
 and server-side notebook execution.
@@ -84,6 +91,22 @@ its output. Formatted for reading, with ids that will differ in your run:
 
 `status` then reports `"executed_cells":1` and `"failed_cells":0`. The notebook is a
 normal `.ipynb` file at `tmp/demo.ipynb`; use any path in your project instead.
+
+The Python SDK opens the same notebook. Save this as `sdk_demo.py`:
+
+```python
+import hypernote
+
+nb = hypernote.connect("tmp/demo.ipynb")
+print(nb.status().summary)
+```
+
+Unlike the CLI, the SDK does not find the server's token by itself. Copy it from the
+URL that `uv run jupyter server list` prints, then run the file with it:
+
+```bash
+HYPERNOTE_TOKEN="<token>" uv run python sdk_demo.py
+```
 
 - If `setup doctor` already reports `"hypernote_api": "ok"` before you start,
   a server is running and you can skip `setup serve`.
