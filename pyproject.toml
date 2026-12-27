@@ -1,6 +1,6 @@
 [project]
 name = "hypernote"
-version = "0.6.0"
+version = "0.7.0"
 description = "Thin control plane for Jupyter notebook execution with jobs, attribution, and runtime lifecycle"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -27,6 +27,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/gilad-rubin/hypernote"
+Documentation = "https://hypernote.giladrubin.com"
 Repository = "https://github.com/gilad-rubin/hypernote"
 Issues = "https://github.com/gilad-rubin/hypernote/issues"
 

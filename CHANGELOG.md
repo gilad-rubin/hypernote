@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-27
+
 ### Changed
 
 - Releases publish to PyPI via Trusted Publishing (OIDC) with PEP 740
