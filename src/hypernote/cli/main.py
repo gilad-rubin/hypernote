@@ -462,7 +462,11 @@ def _build_cat_payload(
     mime_cell_id: str | None = None,
     save_images_dir: str | None = None,
 ) -> dict[str, Any]:
-    status = notebook.status(full=bool(full_output or mime_cell_id or save_images_dir))
+    status = notebook.status(
+        full=bool(full_output or mime_cell_id or save_images_dir),
+        full_source=full_source,
+        max_output_chars=max_output_chars,
+    )
     saved_images: list[str] | None = None
     if save_images_dir is not None:
         focused_cell_id = mime_cell_id or output_cell_id or tail_output_cell_id or cell_id
@@ -1457,10 +1461,11 @@ def status_cmd(
     brief: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    status = notebook.status(full=False if brief else bool(full or full_output))
     if brief:
+        status = notebook.status()
         _echo_json(_brief_status_payload(status, path=notebook.path), pretty=pretty)
         return
+    status = notebook.status(full=bool(full or full_output), max_output_chars=max_output)
     payload = _build_status_payload(
         status,
         path=notebook.path,

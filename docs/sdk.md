@@ -42,8 +42,8 @@ cell. If exact empty state matters, create the notebook with
 - `restart()`
 - `interrupt()`
 - `snapshot()`
-- `status(full=False)`
-- `diff(snapshot=..., full=False)`
+- `status(full=False, full_source=False, max_output_chars=400)`
+- `diff(snapshot=..., full=False, full_source=False, max_output_chars=400)`
 - `to_dict()` (equivalent to `status(full=True).to_dict()`)
 
 ### `CellCollection`
@@ -123,6 +123,9 @@ job.wait(timeout=60)
 
 - `nb.status()` returns current notebook state
 - `nb.status(full=True)` includes full source and outputs
+- `nb.status(max_output_chars=2000)` reads up to 2,000 characters of each output, and
+  `full_source=True` reads complete source; pass the same limit to the preview helpers
+  below, which cannot show more than was read. `0` means no limit
 - `snap = nb.snapshot()` captures a diff baseline
 - `nb.diff(snapshot=snap)` returns changed cells only
 

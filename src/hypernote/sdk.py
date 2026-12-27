@@ -26,6 +26,9 @@ from hypernote.errors import (
     RuntimeUnavailableError,
 )
 from hypernote.observation import (
+    MAX_SUMMARY_OUTPUT_CHARS,
+)
+from hypernote.observation import (
     hash_json as _hash_json,
 )
 from hypernote.observation import (
@@ -675,13 +678,18 @@ class Notebook(_SDKMixin):
         _raise_response(response)
         return response.json()["cell"]
 
-    def _cell_order(self, *, summary: bool = False) -> list[dict[str, Any]]:
-        if summary:
+    def _cell_order(
+        self,
+        *,
+        summary: bool = False,
+        max_output_chars: int = DEFAULT_READ_OUTPUT_CHARS,
+    ) -> list[dict[str, Any]]:
+        if summary and 1 <= max_output_chars <= MAX_SUMMARY_OUTPUT_CHARS:
             response = self._request(
                 "GET",
                 f"/hypernote/api/notebooks/{self._quote_path()}/cells",
                 hypernote=True,
-                params={"view": "summary", "max_chars": DEFAULT_READ_OUTPUT_CHARS},
+                params={"view": "summary", "max_chars": max_output_chars},
             )
             _raise_notebook_response(response, self.path)
             cells = response.json()["cells"]
@@ -751,8 +759,14 @@ class Notebook(_SDKMixin):
         token = _encode_snapshot_token(cells)
         return Snapshot(token=token, timestamp=time.time(), cell_count=len(cells))
 
-    def status(self, *, full: bool = False) -> NotebookStatus:
-        cells = self._cell_order(summary=not full)
+    def status(
+        self,
+        *,
+        full: bool = False,
+        full_source: bool = False,
+        max_output_chars: int = DEFAULT_READ_OUTPUT_CHARS,
+    ) -> NotebookStatus:
+        cells = self._cell_order(summary=not full, max_output_chars=max_output_chars)
         current = Snapshot(
             token=_encode_snapshot_token(cells),
             timestamp=time.time(),
@@ -763,6 +777,8 @@ class Notebook(_SDKMixin):
             _build_cell_status(
                 cell,
                 full=full,
+                full_source=full_source,
+                max_output_chars=max_output_chars,
                 changed=False,
                 change_kinds=(),
             )
@@ -777,8 +793,15 @@ class Notebook(_SDKMixin):
             summary=_build_summary(self.path, runtime_status, cells, diff=False),
         )
 
-    def diff(self, *, snapshot: Snapshot, full: bool = False) -> NotebookStatus:
-        cells = self._cell_order(summary=not full)
+    def diff(
+        self,
+        *,
+        snapshot: Snapshot,
+        full: bool = False,
+        full_source: bool = False,
+        max_output_chars: int = DEFAULT_READ_OUTPUT_CHARS,
+    ) -> NotebookStatus:
+        cells = self._cell_order(summary=not full, max_output_chars=max_output_chars)
         current = Snapshot(
             token=_encode_snapshot_token(cells),
             timestamp=time.time(),
@@ -812,6 +835,8 @@ class Notebook(_SDKMixin):
                     _build_cell_status(
                         cell,
                         full=full,
+                        full_source=full_source,
+                        max_output_chars=max_output_chars,
                         changed=True,
                         change_kinds=tuple(change_kinds),
                     )
@@ -1233,6 +1258,8 @@ def _build_cell_status(
     cell: dict[str, Any],
     *,
     full: bool,
+    full_source: bool,
+    max_output_chars: int,
     changed: bool,
     change_kinds: tuple[ChangeKind, ...],
 ) -> CellStatus:
@@ -1243,11 +1270,14 @@ def _build_cell_status(
         type=CellType(cell.get("cell_type", CellType.CODE.value)),
         changed=changed,
         change_kinds=change_kinds,
-        source=source if full else _truncate(source, SUMMARY_SOURCE_CHARS),
+        source=source if full or full_source else _truncate(source, SUMMARY_SOURCE_CHARS),
         outputs=(
             tuple(outputs)
             if full or all(_is_summarized_output(output) for output in outputs)
-            else tuple(_summarize_output(output) for output in outputs)
+            else tuple(
+                _summarize_output(output, max_chars=max_output_chars, preserve_lines=True)
+                for output in outputs
+            )
         ),
         execution_count=cell.get("execution_count"),
     )
