@@ -19,11 +19,8 @@ uv init --python 3.13
 Install Hypernote as a development dependency:
 
 ```bash
-uv add --dev "hypernote>=0.6.0" "jupyter-server-nbmodel==0.1.1a4"
+uv add --dev hypernote
 ```
-
-Hypernote 0.6.0 requires that exact prerelease of `jupyter-server-nbmodel`; without
-naming it, `uv` before 0.12 skips prereleases and installs the older Hypernote 0.5.0.
 
 This also installs what Hypernote runs on: JupyterLab, shared-document support,
 and server-side notebook execution.

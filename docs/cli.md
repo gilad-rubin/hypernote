@@ -49,7 +49,7 @@ Commands often append contextual hints. In human mode they appear as `hint:` lin
   - interrupt active execution
 - `status PATH`
   - summary-first notebook state with aggregates, filtered cell lists, and recovery hints
-  - use `--failed`, `--query TEXT`, `--full`, `--max-output N`, and `--full-output`
+  - use `--failed`, `--query TEXT`, `--full`, `--max-output N` (default 400, `0` for no limit), and `--full-output`
 - `diff PATH --snapshot TOKEN`
   - changes since a snapshot
 - `cat PATH`

@@ -12,6 +12,7 @@ uv run hypernote setup doctor
 # If no Hypernote API is reachable, start the server from this repo.
 # setup serve is local-only and refuses non-loopback hosts.
 # Omit --no-browser when you want setup to open JupyterLab immediately.
+mkdir -p tmp
 uv run hypernote setup serve --no-browser > tmp/hypernote-serve.log 2>&1 &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   uv run hypernote setup doctor | grep -q '"hypernote_api"[[:space:]]*:[[:space:]]*"ok"' && break

@@ -254,6 +254,32 @@ async def test_cells_summary_bounds_rich_outputs_before_http_transport(
     assert len(summarized["outputs_hash"]) == 64
 
 
+async def test_cli_max_output_reads_past_the_default_preview(
+    jupyter_api,
+    live_server: LiveServer,
+):
+    notebook = f"hypernote-max-output-{asyncio.get_running_loop().time():.6f}.ipynb"
+    cell = code_cell("long", "print('line\\n' * 100_000)")
+    cell["execution_count"] = 1
+    text = "line\n" * 100_000
+    cell["outputs"] = [{"output_type": "stream", "name": "stdout", "text": text}]
+    await create_notebook(jupyter_api, notebook, cell)
+
+    async def read_output(*args: str) -> str:
+        result = await asyncio.to_thread(
+            CliRunner().invoke,
+            cli,
+            ["--server", live_server.base_url, "cat", notebook, "--output", "long", *args],
+        )
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)["outputs"][0]["text"]
+
+    assert len(await read_output()) == 400
+    assert len(await read_output("--max-output", "3002")) == 3_002
+    assert len(await read_output("--max-output", "200002")) == 200_002
+    assert await read_output("--full-output") == text
+
+
 async def test_sdk_diff_reports_add_edit_and_execution_changes(
     jupyter_api,
     live_server: LiveServer,

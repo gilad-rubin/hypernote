@@ -13,8 +13,8 @@ Read these first:
 
 Releases: see [Release Process](release.md). Always via PR — release-prep
 commits go through review like feature work. Workflow lives at
-[`.github/workflows/release.yml`](../.github/workflows/release.yml); PyPI
-auth via the `PYPI_API_TOKEN` GitHub Actions secret.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml); it publishes to
+PyPI by Trusted Publishing (OIDC) from the `pypi` environment, with no stored token.
 
 Rules:
 

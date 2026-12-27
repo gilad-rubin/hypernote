@@ -280,7 +280,14 @@ class FakeCellStatus:
 
 
 class FakeNotebookStatus:
-    def __init__(self, notebook: "FakeNotebook", *, diff: bool = False, full: bool = False):
+    def __init__(
+        self,
+        notebook: "FakeNotebook",
+        *,
+        diff: bool = False,
+        full: bool = False,
+        max_output_chars: int = 400,
+    ):
         self.notebook_path = notebook.path
         self.summary = f"{notebook.path} · {'diff' if diff else 'status'}"
         self.current = SimpleNamespace(token="snap-123")
@@ -294,7 +301,7 @@ class FakeNotebookStatus:
                     tuple(notebook._cells[cell_id]["outputs"])
                     if full
                     else tuple(
-                        summarize_output(output, max_chars=400, preserve_lines=True)
+                        summarize_output(output, max_chars=max_output_chars, preserve_lines=True)
                         for output in notebook._cells[cell_id]["outputs"]
                     )
                 ),
@@ -451,9 +458,15 @@ class FakeNotebook:
     def interrupt(self) -> None:
         self.interrupted = True
 
-    def status(self, *, full: bool = False) -> FakeNotebookStatus:
+    def status(
+        self,
+        *,
+        full: bool = False,
+        full_source: bool = False,  # noqa: ARG002
+        max_output_chars: int = 400,
+    ) -> FakeNotebookStatus:
         self.status_full_args.append(full)
-        return FakeNotebookStatus(self, diff=False, full=full)
+        return FakeNotebookStatus(self, full=full, max_output_chars=max_output_chars)
 
     def diff(self, *, snapshot, full: bool = False) -> FakeNotebookStatus:  # noqa: ARG002
         return FakeNotebookStatus(self, diff=True, full=full)

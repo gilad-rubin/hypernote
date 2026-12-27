@@ -14,9 +14,9 @@ classifiers = [
 dependencies = [
     "jupyter-core>=5.1",
     "jupyter-server>=2.16",
-    "jupyter-server-nbmodel==0.1.1a4",
+    "jupyter-server-nbmodel==0.1.2",
     "jupyter-server-ydoc>=1.0,<2.4",
-    "jupyterlab>=4.0",
+    "jupyterlab>=4.6.1",
     "jupyter-collaboration>=3.0",
     "jupyter-docprovider>=2.0",
     "pycrdt>=0.12",

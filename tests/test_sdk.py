@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from click.testing import CliRunner
 
 import hypernote
 from hypernote import (
@@ -21,7 +22,8 @@ from hypernote import (
     JobStatus,
     RuntimeStatus,
 )
-from hypernote.observation import summarize_output
+from hypernote.cli import main as cli_main
+from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS, summarize_output
 
 
 def _make_transport():
@@ -78,6 +80,8 @@ def _make_transport():
             )
             notebook = state["notebooks"][notebook_path]
             max_chars = int(request.url.params.get("max_chars", "400"))
+            if not 1 <= max_chars <= MAX_SUMMARY_OUTPUT_CHARS:
+                return httpx.Response(400, request=request)
             cells = []
             for index, cell in enumerate(notebook["cells"]):
                 source = cell.get("source", "")
@@ -485,6 +489,99 @@ def test_status_compact_dict_and_cell_helpers():
     assert output_payload["cell_id"] == "hello-cell"
     assert output_payload["output_count"] == 1
     assert output_payload["tail_output"]
+
+
+LONG_OUTPUT = "o" * (MAX_SUMMARY_OUTPUT_CHARS + 500)
+LONG_SOURCE = "value = '" + "s" * 300 + "'"
+
+
+def _notebook_with_long_cell():
+    state, transport = _make_transport()
+    nb = hypernote.connect(
+        "tmp/sdk-long.ipynb", create=True, server="http://test", transport=transport
+    )
+    empty = nb.snapshot()
+    nb.cells.insert_code(LONG_SOURCE, id="long")
+    state["notebooks"]["tmp/sdk-long.ipynb"]["cells"][0]["outputs"] = [
+        {"output_type": "stream", "name": "stdout", "text": LONG_OUTPUT}
+    ]
+    return nb, empty
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected_chars"),
+    [
+        (50, 50),
+        (400, 400),
+        (1_500, 1_500),
+        (MAX_SUMMARY_OUTPUT_CHARS, MAX_SUMMARY_OUTPUT_CHARS),
+        (MAX_SUMMARY_OUTPUT_CHARS + 1, MAX_SUMMARY_OUTPUT_CHARS + 1),
+        (0, len(LONG_OUTPUT)),
+    ],
+)
+@pytest.mark.parametrize(
+    ("args", "read_text"),
+    [
+        (["status"], lambda payload: payload["cells"][0]["output_preview"]),
+        (["cat"], lambda payload: payload["cells"][0]["outputs"][0]["text"]),
+        (["cat", "--cell", "long"], lambda payload: payload["cells"][0]["outputs"][0]["text"]),
+        (["cat", "--output", "long"], lambda payload: payload["outputs"][0]["text"]),
+        (["cat", "--tail-output", "long"], lambda payload: payload["tail_output"]),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, list) else None,
+)
+def test_cli_max_output_sets_how_much_output_is_read(
+    monkeypatch, args, read_text, limit, expected_chars
+):
+    nb, _ = _notebook_with_long_cell()
+    monkeypatch.setattr(cli_main, "connect", lambda *_args, **_kwargs: nb)
+
+    result = CliRunner().invoke(
+        cli_main.cli, [args[0], nb.path, *args[1:], "--max-output", str(limit), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(read_text(json.loads(result.output))) == expected_chars
+
+
+def test_cli_read_defaults_and_full_output_are_independent_of_max_output(monkeypatch):
+    nb, _ = _notebook_with_long_cell()
+    monkeypatch.setattr(cli_main, "connect", lambda *_args, **_kwargs: nb)
+
+    def read(*args):
+        result = CliRunner().invoke(cli_main.cli, ["cat", nb.path, "--json", *args])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)["cells"][0]
+
+    default = read()
+    assert len(default["outputs"][0]["text"]) == 400
+    assert default["output_total_chars"] == len(LONG_OUTPUT)
+    assert "source" not in default
+    assert read("--full-output", "--max-output", "50")["outputs"][0]["text"] == LONG_OUTPUT
+
+
+def test_cat_full_returns_the_complete_source(monkeypatch):
+    nb, _ = _notebook_with_long_cell()
+    monkeypatch.setattr(cli_main, "connect", lambda *_args, **_kwargs: nb)
+
+    result = CliRunner().invoke(cli_main.cli, ["cat", nb.path, "--full", "--json"])
+
+    cell = json.loads(result.output)["cells"][0]
+    assert cell["source"] == LONG_SOURCE
+    assert len(cell["outputs"][0]["text"]) == 400
+
+
+def test_sdk_status_and_diff_read_as_much_as_asked():
+    nb, empty = _notebook_with_long_cell()
+
+    for read in (nb.status, lambda **sizes: nb.diff(snapshot=empty, **sizes)):
+        sized = read(max_output_chars=1_500, full_source=True).cells[0]
+        assert len(sized.output_payload(max_chars=1_500)["outputs"][0]["text"]) == 1_500
+        assert sized.source == LONG_SOURCE
+
+        default = read().cells[0]
+        assert len(default.outputs[0]["text"]) == 400
+        assert len(default.source) == 120
 
 
 def test_stream_output_lists_are_normalized_for_previews():

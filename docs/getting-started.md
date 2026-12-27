@@ -7,7 +7,7 @@ notebook paths line up with it. The project needs a `pyproject.toml` and Python
 3.11 through 3.13:
 
 ```bash
-uv add hypernote --dev
+uv add --dev hypernote
 ```
 
 The default install includes the JupyterLab integration stack Hypernote needs:
