@@ -685,6 +685,28 @@ def test_output_written_to_the_file_outside_jupyter_is_untrusted_in_an_open_tab(
     assert [output["data"]["text/html"] for output in nb.cells["graph"].outputs] == [SAVED_HTML]
 
 
+def test_trusting_a_notebook_in_one_tab_leaves_its_output_as_it_is(
+    page, live_server: LiveServer
+):
+    notebook_path = unique_notebook_path("hypernote-browser-tabs")
+    _write_notebook(live_server, notebook_path, _cell_with_saved_output("saved", "1"))
+    other_tabs = [page.context.new_page() for _ in range(2)]
+    for tab in (page, *other_tabs):
+        _open_notebook(tab, live_server, notebook_path)
+        _assert_saved_output_is_inert(tab)
+
+    page.bring_to_front()
+    page.keyboard.press("Control+Shift+C")
+    page.locator(".lm-CommandPalette-input").fill("Trust Notebook")
+    page.keyboard.press("Enter")
+    page.locator(".jp-Dialog .jp-mod-accept").click()
+    _wait_for_condition(lambda: page.evaluate("window.savedScriptRan"), timeout=10)
+    page.wait_for_timeout(2000)
+
+    saved = _connect(live_server, notebook_path).cells["saved"].outputs
+    assert [output["data"]["text/html"] for output in saved] == [SAVED_HTML]
+
+
 def _wait_for_cell(page, cell_label: str):
     locator = page.locator(".jp-CodeCell").filter(has_text=cell_label).last
     locator.wait_for(timeout=30000)
