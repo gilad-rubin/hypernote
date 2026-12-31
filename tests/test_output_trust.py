@@ -34,6 +34,7 @@ class _KernelClient:
 def notebook(monkeypatch) -> YNotebook:
     """An untrusted notebook, open on a server where Hypernote has started."""
     monkeypatch.setattr(actions, "_get_ycell", actions._get_ycell)
+    monkeypatch.setattr(YNotebook, "_update_cell", YNotebook._update_cell)
     trust_executed_cells()
     cells = [
         {**code_cell(cell_id, "1"), "metadata": {"trusted": False}, "outputs": [SAVED_OUTPUT]}
@@ -100,3 +101,18 @@ async def test_a_reopened_notebook_is_trusted_once_every_saved_output_was_replac
 
     await _run(notebook, "second")
     assert await trust_after_reopening() == [True, True]
+
+
+@pytest.mark.parametrize(("trusted", "rebuilt"), [(False, True), (True, False)])
+async def test_an_open_tab_rebuilds_a_cell_whose_file_lost_its_trust(notebook, trusted, rebuilt):
+    await _run(notebook, "first")
+    content = notebook.get()
+    content["cells"][0].update(outputs=[SAVED_OUTPUT], metadata={"trusted": trusted})
+    changes = []
+    subscription = notebook.ycells.observe(lambda event: changes.extend(event.delta))
+
+    notebook.set(content)
+    notebook.ycells.unobserve(subscription)
+
+    assert any("insert" in change for change in changes) is rebuilt
+    assert notebook.get()["cells"] == content["cells"]

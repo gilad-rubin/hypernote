@@ -9,13 +9,17 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from jupyter_server_nbmodel import actions
+from jupyter_server_ydoc.rooms import YDOCS
 
 
 def trust_executed_cells() -> None:
-    """Mark each cell trusted when nbmodel's worker starts it, whoever asked for the run."""
+    """Trust each cell when nbmodel's worker starts it, until its file says otherwise."""
     nbmodel_actions: Any = actions
     if not hasattr(nbmodel_actions._get_ycell, "__wrapped__"):
         nbmodel_actions._get_ycell = _clear_and_trust(nbmodel_actions._get_ycell)
+    notebook_class: Any = YDOCS["notebook"]
+    if not hasattr(notebook_class._update_cell, "__wrapped__"):
+        notebook_class._update_cell = _replace_if_trust_is_lost(notebook_class._update_cell)
 
 
 def _clear_and_trust(
@@ -33,3 +37,18 @@ def _clear_and_trust(
         return ycell
 
     return get_trusted_ycell
+
+
+def _replace_if_trust_is_lost(update_cell: Callable[..., bool]) -> Callable[..., bool]:
+    """Make an open tab build the cell again, because it reads lost trust only then."""
+
+    @functools.wraps(update_cell)
+    def update_unless_trust_is_lost(
+        notebook: Any, old_cell: dict[str, Any], new_cell: dict[str, Any], old_ycell: Any
+    ) -> bool:
+        was_trusted = old_cell["metadata"].get("trusted", False)
+        if was_trusted and not new_cell["metadata"].get("trusted", False):
+            return False
+        return update_cell(notebook, old_cell=old_cell, new_cell=new_cell, old_ycell=old_ycell)
+
+    return update_unless_trust_is_lost

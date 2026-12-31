@@ -682,6 +682,7 @@ def test_output_written_to_the_file_outside_jupyter_is_untrusted_in_an_open_tab(
     _write_notebook(live_server, notebook_path, _cell_with_saved_output("graph", IFRAME_SOURCE))
 
     _assert_saved_output_is_inert(page)
+    assert [output["data"]["text/html"] for output in nb.cells["graph"].outputs] == [SAVED_HTML]
 
 
 def _wait_for_cell(page, cell_label: str):

@@ -1,7 +1,7 @@
 {
   "name": "hypernote",
   "version": "1.0.0",
-  "description": "Trusts a cell in an open JupyterLab tab when the shared document does, and stops when it does not.",
+  "description": "Trusts a cell in an open JupyterLab tab when it runs on the server.",
   "homepage": "https://github.com/gilad-rubin/hypernote",
   "license": "MIT",
   "dependencies": {

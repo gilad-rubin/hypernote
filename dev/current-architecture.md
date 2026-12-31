@@ -120,11 +120,20 @@ halves:
    came first, an open tab would run a script saved in the file just before the run
    replaces it.
 2. JupyterLab reads `metadata.trusted` only when it builds a cell, so a tab that is
-   already open would not notice. The `labextension/` plugin keeps each open code cell
-   equal to the shared document, both ways. It takes trust away on `metadataChanged`,
-   which comes before the new outputs reach the page, and gives it on `changed`, which
-   comes after the old ones have left. The first matters when a file changes outside
-   Jupyter while its notebook is open.
+   already open would not notice. The `labextension/` plugin trusts an open cell when
+   the shared document does and the cell has no output, which is how that transaction
+   leaves it.
+
+The plugin never touches a cell that has output. Changing the trust of such a cell makes
+JupyterLab write its outputs back to the shared document, over newer ones, and twice
+when two tabs do it. So a tab that was offline while a cell ran shows its output
+stripped until the page is reloaded.
+
+A file can also change outside Jupyter while its notebook is open. Its signature no
+longer matches, so its cells load untrusted, but an open tab would show the new outputs
+with the trust the cell had. `trust_executed_cells` therefore also wraps
+`YNotebook._update_cell`: a cell that loses its trust is replaced in the shared document
+instead of updated, and the tab builds it again as untrusted.
 
 Nothing else becomes trusted. A saved output that did not run here stays stripped, and
 while one is left the notary does not sign the notebook. Reopened from its file, such a
