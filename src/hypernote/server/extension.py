@@ -24,6 +24,7 @@ from hypernote.server.handlers import (
     NotebookCellMoveHandler,
     NotebookCellsHandler,
     NotebookDocumentHandler,
+    NotebookReadsHandler,
     RuntimeOpenHandler,
     RuntimeStatusHandler,
     RuntimeStopHandler,
@@ -207,6 +208,11 @@ class HypernoteExtension(ExtensionApp):
                 (
                     r"/hypernote/api/notebooks/(?P<notebook_id>.+)/cells",
                     NotebookCellsHandler,
+                    kwargs,
+                ),
+                (
+                    r"/hypernote/api/notebooks/(?P<notebook_id>.+)/reads",
+                    NotebookReadsHandler,
                     kwargs,
                 ),
                 (

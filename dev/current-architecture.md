@@ -72,6 +72,17 @@ Jupyter shared document + kernel/session primitives
 - a cell id names one cell: inserts and new notebooks that repeat an id are
   refused with HTTP 409
 - an edit resolves every cell it names before it changes the document
+- a write to an existing cell passes one check, `_writable_cell_index` in
+  `execution_orchestrator.py`: the cell's text must hash to what the writer last read or
+  wrote, as the ledger recorded it per notebook, actor and cell. The check first takes in
+  a change to the file, and nothing is awaited between it and the change. A new endpoint
+  that changes a cell must pass a `WriteGuard` to it
+- a read is what a client showed, not what it fetched. A plain `GET` counts; the SDK and
+  CLI send `peek=1` for their own lookups, such as the one `nb.cells[id]` makes right
+  before a write, and report what they showed to `POST .../reads`. A clipped read never
+  moves a record, since the clip may hide the change
+- an accepted replace or clear rewrites the cell in place. Swapping it for a new one
+  would drop keystrokes that are still on their way from an open tab
 
 ## Bounded observation path
 

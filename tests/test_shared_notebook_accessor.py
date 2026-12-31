@@ -395,3 +395,26 @@ async def test_clear_outputs_refuses_a_text_cell_and_leaves_it_valid(monkeypatch
 
     assert document.get() == before
     nbformat.validate(document.get())
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda accessor: accessor.replace_cell_source("demo.ipynb", "a", "print('agent')"),
+        lambda accessor: accessor.clear_outputs("demo.ipynb", "a"),
+    ],
+    ids=["replace", "clear-outputs"],
+)
+async def test_an_edit_keeps_what_a_person_types_at_the_same_moment(monkeypatch, edit):
+    accessor, document = _open_notebook(monkeypatch, "a")
+    tab = YNotebook()
+    tab.ydoc.apply_update(document.ydoc.get_update())
+    before = tab.ydoc.get_state()
+    source = tab.ycells[0]["source"]
+    source += "# typed"
+    keystrokes_on_their_way = tab.ydoc.get_update(before)
+
+    await edit(accessor)
+    document.ydoc.apply_update(keystrokes_on_their_way)
+
+    assert "# typed" in str(document.ycells[0]["source"])

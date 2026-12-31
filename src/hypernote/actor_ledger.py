@@ -1,8 +1,9 @@
-"""Ephemeral ledger for job tracking and cell attribution metadata.
+"""Ephemeral ledger for job tracking, cell attribution and what each actor last read.
 
 Hypernote treats runtimes as server-owned but notebook-scoped and ephemeral.
 This ledger mirrors that model: it keeps recent job state and attribution in
 memory, and callers can evict a notebook's state when its runtime is stopped.
+What each actor last read is about the document, not the runtime, so it stays.
 """
 
 from __future__ import annotations
@@ -120,6 +121,23 @@ class Ledger(Protocol):
 
     async def list_cell_attributions(self, notebook_id: str) -> list[CellAttribution]: ...
 
+    async def record_cell_read(
+        self,
+        notebook_id: str,
+        actor_id: str,
+        cell_id: str,
+        source_hash: str,
+        *,
+        complete: bool = True,
+    ) -> None: ...
+
+    async def get_cell_read(
+        self,
+        notebook_id: str,
+        actor_id: str,
+        cell_id: str,
+    ) -> str | None: ...
+
     async def evict_notebook(self, notebook_id: str) -> None: ...
 
 
@@ -132,7 +150,8 @@ class MemoryLedger:
     """In-memory notebook-scoped ledger.
 
     Jobs remain queryable while a notebook runtime is alive and retain a small
-    bounded recent history. Notebook eviction clears both jobs and attribution.
+    bounded recent history. Notebook eviction clears both jobs and attribution,
+    and keeps cell reads.
     """
 
     def __init__(self, policy: MemoryLedgerPolicy | None = None):
@@ -141,6 +160,7 @@ class MemoryLedger:
         self._jobs_by_id: dict[str, Job] = {}
         self._job_ids_by_notebook: dict[str, list[str]] = defaultdict(list)
         self._cell_attribution: dict[tuple[str, str], CellAttribution] = {}
+        self._cell_reads: dict[tuple[str, str, str], str] = {}
 
     async def initialize(self) -> None:
         return None
@@ -150,6 +170,7 @@ class MemoryLedger:
             self._jobs_by_id.clear()
             self._job_ids_by_notebook.clear()
             self._cell_attribution.clear()
+            self._cell_reads.clear()
 
     async def create_job(
         self,
@@ -289,6 +310,32 @@ class MemoryLedger:
             ]
             attrs.sort(key=lambda attr: attr.updated_at, reverse=True)
             return [_copy_attribution(attr) for attr in attrs]
+
+    async def record_cell_read(
+        self,
+        notebook_id: str,
+        actor_id: str,
+        cell_id: str,
+        source_hash: str,
+        *,
+        complete: bool = True,
+    ) -> None:
+        """Record the version of a cell's text that an actor was shown or wrote.
+
+        A clipped read never replaces a record: it may have hidden what changed."""
+        key = (notebook_id, actor_id, cell_id)
+        async with self._lock:
+            if complete or key not in self._cell_reads:
+                self._cell_reads[key] = source_hash
+
+    async def get_cell_read(
+        self,
+        notebook_id: str,
+        actor_id: str,
+        cell_id: str,
+    ) -> str | None:
+        async with self._lock:
+            return self._cell_reads.get((notebook_id, actor_id, cell_id))
 
     async def evict_notebook(self, notebook_id: str) -> None:
         async with self._lock:

@@ -7,18 +7,20 @@ import json
 import urllib.parse
 import uuid
 from http import HTTPStatus
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 import tornado.web
 from jupyter_server.base.handlers import APIHandler
 
 from hypernote.actor_ledger import ActorType, JobStatus
+from hypernote.errors import StaleCellError
 from hypernote.execution_orchestrator import (
     DuplicateCellIdError,
     ExecutionOrchestrator,
     NotCodeCellError,
+    WriteGuard,
 )
-from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS
+from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS, hash_text
 from hypernote.runtime_manager import RuntimeKernelMismatchError
 
 
@@ -51,6 +53,50 @@ class BaseHypernoteHandler(APIHandler):
     @staticmethod
     def decode_notebook_id(notebook_id: str) -> str:
         return urllib.parse.unquote(notebook_id)
+
+    async def record_cell_text(
+        self,
+        orch: ExecutionOrchestrator,
+        notebook_id: str,
+        cells: Iterable[Mapping[str, object]],
+    ) -> None:
+        """Record that this actor now knows the text of these cells: it wrote or was sent it."""
+        actor_id, _ = self.get_actor()
+        for cell in cells:
+            if "id" in cell:
+                await orch.ledger.record_cell_read(
+                    notebook_id,
+                    actor_id,
+                    str(cell["id"]),
+                    hash_text(_joined_source(cell)),
+                )
+
+    async def record_read(
+        self,
+        orch: ExecutionOrchestrator,
+        notebook_id: str,
+        cells: Iterable[Mapping[str, object]],
+    ) -> None:
+        """Count this request as a read, unless its client says that it only peeks."""
+        if self.get_query_argument("peek", "0") == "0":
+            await self.record_cell_text(orch, notebook_id, cells)
+
+    async def write_guard(
+        self, orch: ExecutionOrchestrator, notebook_id: str, cell_id: str
+    ) -> WriteGuard:
+        actor_id, _ = self.get_actor()
+        last_read_hash = await orch.ledger.get_cell_read(notebook_id, actor_id, cell_id)
+        return WriteGuard(notebook_id, actor_id, cell_id, last_read_hash)
+
+    def refuse_stale_write(self, refusal: StaleCellError) -> None:
+        self.write_json(
+            {
+                "message": str(refusal),
+                "cell_id": refusal.cell_id,
+                "current_source": refusal.current_source,
+            },
+            status=HTTPStatus.CONFLICT,
+        )
 
 
 class ServerDiagnosticsHandler(APIHandler):
@@ -106,6 +152,8 @@ class NotebookDocumentHandler(BaseHypernoteHandler):
             model = await orch.notebook_accessor.get_notebook_model(notebook_id, content=content)
         except Exception as exc:
             raise tornado.web.HTTPError(404, reason=str(exc)) from exc
+        if content:
+            await self.record_read(orch, notebook_id, model["content"]["cells"])
         self.write_json(model)
 
     @tornado.web.authenticated
@@ -119,6 +167,7 @@ class NotebookDocumentHandler(BaseHypernoteHandler):
             raise tornado.web.HTTPError(409, reason=str(exc)) from exc
         except Exception as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
+        await self.record_cell_text(orch, notebook_id, model["content"]["cells"])
         self.write_json(model)
 
 
@@ -144,6 +193,7 @@ class NotebookCellsHandler(BaseHypernoteHandler):
             summary=view == "summary",
             max_output_chars=max_chars,
         )
+        await self.record_read(orch, notebook_id, cells)
         self.write_json({"cells": cells})
 
     @tornado.web.authenticated
@@ -153,7 +203,7 @@ class NotebookCellsHandler(BaseHypernoteHandler):
         actor_id, actor_type = self.get_actor()
         cell_type = body.get("cell_type", "code")
         cell_id = body.get("id") or uuid.uuid4().hex[:12]
-        source = body.get("source", "")
+        source = _joined_source(body)
         cell = {
             "id": cell_id,
             "cell_type": cell_type,
@@ -172,6 +222,7 @@ class NotebookCellsHandler(BaseHypernoteHandler):
             raise tornado.web.HTTPError(409, reason=str(exc)) from exc
         except ValueError as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
+        await self.record_cell_text(orch, notebook_id, [{"id": cell_id, "source": source}])
         await orch.ledger.update_cell_attribution(
             notebook_id,
             created["id"],
@@ -179,6 +230,30 @@ class NotebookCellsHandler(BaseHypernoteHandler):
             editor_type=actor_type,
         )
         self.write_json({"cell": created}, status=HTTPStatus.CREATED)
+
+
+class NotebookReadsHandler(BaseHypernoteHandler):
+    """Takes what a client showed its reader of the cells it peeked at."""
+
+    @tornado.web.authenticated
+    async def post(self, notebook_id: str) -> None:
+        notebook_id = self.decode_notebook_id(notebook_id)
+        actor_id, _ = self.get_actor()
+        orch = await self.get_orch()
+        try:
+            reads = [
+                (read["id"], read["source_hash"], read["complete"])
+                for read in self.get_json_body()["cells"]
+            ]
+        except (KeyError, TypeError) as exc:
+            raise tornado.web.HTTPError(
+                400, reason="cells must list an id, source_hash and complete for each cell"
+            ) from exc
+        for cell_id, source_hash, complete in reads:
+            await orch.ledger.record_cell_read(
+                notebook_id, actor_id, cell_id, source_hash, complete=complete
+            )
+        self.write_json({"recorded": len(reads)})
 
 
 class NotebookCellHandler(BaseHypernoteHandler):
@@ -190,6 +265,7 @@ class NotebookCellHandler(BaseHypernoteHandler):
             cell = await orch.notebook_accessor.get_cell(notebook_id, cell_id)
         except ValueError as exc:
             raise tornado.web.HTTPError(404, reason=str(exc)) from exc
+        await self.record_read(orch, notebook_id, [cell])
         self.write_json({"cell": cell})
 
     @tornado.web.authenticated
@@ -199,15 +275,20 @@ class NotebookCellHandler(BaseHypernoteHandler):
         body = self.get_json_body()
         if "source" not in body:
             raise tornado.web.HTTPError(400, reason="source required")
+        source = _joined_source(body)
         orch = await self.get_orch()
         try:
             cell = await orch.notebook_accessor.replace_cell_source(
                 notebook_id,
                 cell_id,
-                body["source"],
+                source,
+                guard=await self.write_guard(orch, notebook_id, cell_id),
             )
+        except StaleCellError as exc:
+            return self.refuse_stale_write(exc)
         except ValueError as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
+        await self.record_cell_text(orch, notebook_id, [{"id": cell_id, "source": source}])
         await orch.ledger.update_cell_attribution(
             notebook_id,
             cell_id,
@@ -221,7 +302,13 @@ class NotebookCellHandler(BaseHypernoteHandler):
         notebook_id = self.decode_notebook_id(notebook_id)
         orch = await self.get_orch()
         try:
-            await orch.notebook_accessor.delete_cell(notebook_id, cell_id)
+            await orch.notebook_accessor.delete_cell(
+                notebook_id,
+                cell_id,
+                guard=await self.write_guard(orch, notebook_id, cell_id),
+            )
+        except StaleCellError as exc:
+            return self.refuse_stale_write(exc)
         except ValueError as exc:
             raise tornado.web.HTTPError(404, reason=str(exc)) from exc
         self.write_json({"deleted": True})
@@ -240,7 +327,10 @@ class NotebookCellMoveHandler(BaseHypernoteHandler):
                 cell_id,
                 before=body.get("before"),
                 after=body.get("after"),
+                guard=await self.write_guard(orch, notebook_id, cell_id),
             )
+        except StaleCellError as exc:
+            return self.refuse_stale_write(exc)
         except ValueError as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
         await orch.ledger.update_cell_attribution(
@@ -259,7 +349,13 @@ class NotebookCellClearOutputsHandler(BaseHypernoteHandler):
         actor_id, actor_type = self.get_actor()
         orch = await self.get_orch()
         try:
-            cell = await orch.notebook_accessor.clear_outputs(notebook_id, cell_id)
+            cell = await orch.notebook_accessor.clear_outputs(
+                notebook_id,
+                cell_id,
+                guard=await self.write_guard(orch, notebook_id, cell_id),
+            )
+        except StaleCellError as exc:
+            return self.refuse_stale_write(exc)
         except NotCodeCellError as exc:
             raise tornado.web.HTTPError(400, reason=str(exc)) from exc
         except ValueError as exc:
@@ -483,6 +579,12 @@ class KernelRestartInterceptHandler(BaseHypernoteHandler):
         self.set_header("Content-Type", "application/json")
         self.write(json.dumps(model, default=str))
         self.finish()
+
+
+def _joined_source(cell: Mapping[str, object]) -> str:
+    """The cell's text as one string: notebook JSON may hold it as a list of lines."""
+    source = cell.get("source")
+    return "".join(source) if isinstance(source, list) else str(source or "")
 
 
 async def _ensure_async(value: Any) -> Any:

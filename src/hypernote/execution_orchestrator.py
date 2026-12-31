@@ -11,8 +11,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import shlex
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -23,6 +25,7 @@ from jupyter_server_ydoc.utils import encode_file_path, room_id_from_encoded_pat
 from pycrdt import Map
 
 from hypernote.actor_ledger import ActorType, Job, JobAction, JobStatus, Ledger
+from hypernote.errors import StaleCellError
 from hypernote.observation import hash_json, hash_text, summarize_output
 from hypernote.runtime_manager import (
     KernelDiedError,
@@ -61,6 +64,37 @@ class NotCodeCellError(ValueError):
 
     def __init__(self, cell_id: str, cell_type: str) -> None:
         super().__init__(f"Cell '{cell_id}' is a {cell_type} cell, not code")
+
+
+@dataclass(frozen=True)
+class WriteGuard:
+    """Refuses a write to a cell whose current text its writer has not read."""
+
+    notebook_id: str
+    actor_id: str
+    cell_id: str
+    last_read_hash: str | None
+
+    def require_current(self, source: str, *, removes_text: bool) -> None:
+        """Raise unless the writer last read this text, or never read it and removes none."""
+        if self.last_read_hash == hash_text(source):
+            return
+        if self.last_read_hash is None and not (removes_text and source):
+            return
+        reason = (
+            f"'{self.actor_id}' has not read cell '{self.cell_id}' since this server started"
+            if self.last_read_hash is None
+            else f"Cell '{self.cell_id}' changed after '{self.actor_id}' last read all of it"
+        )
+        path, cell_id = shlex.quote(self.notebook_id), shlex.quote(self.cell_id)
+        raise StaleCellError(
+            f"{reason}, so nothing was written. Read it with "
+            f"`hypernote cat {path} --cell {cell_id} --full` or "
+            f"`nb.cells[{self.cell_id!r}].source`, make your change to that text, and retry.\n"
+            f"Current text of cell '{self.cell_id}':\n{source}",
+            cell_id=self.cell_id,
+            current_source=source,
+        )
 
 
 class SharedNotebookAccessor:
@@ -231,22 +265,35 @@ class SharedNotebookAccessor:
         notebook_id: str,
         cell_id: str,
         source: str,
+        *,
+        guard: WriteGuard | None = None,
     ) -> dict[str, Any]:
+        """Rewrite the cell's own text, so what a person is typing in it right now stays."""
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = _find_ycell_index(notebook.ycells, cell_id)
-        cell = notebook.get_cell(index)
-        cell["source"] = source
-        _set_code_fields(cell)
-        notebook.set_cell(index, cell)
+        index = await self._writable_cell_index(room, cell_id, guard, removes_text=True)
+        ycell = notebook.ycells[index]
+        with ycell.doc.transaction():
+            text = ycell["source"]
+            text.clear()
+            text += source
+            if ycell["cell_type"] != "code":
+                ycell.pop("outputs", None)
+                ycell.pop("execution_count", None)
         _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
 
-    async def delete_cell(self, notebook_id: str, cell_id: str) -> None:
+    async def delete_cell(
+        self,
+        notebook_id: str,
+        cell_id: str,
+        *,
+        guard: WriteGuard | None = None,
+    ) -> None:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = _find_ycell_index(notebook.ycells, cell_id)
+        index = await self._writable_cell_index(room, cell_id, guard, removes_text=True)
         notebook.ycells.pop(index)
         _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
@@ -258,11 +305,12 @@ class SharedNotebookAccessor:
         *,
         before: str | None = None,
         after: str | None = None,
+        guard: WriteGuard | None = None,
     ) -> dict[str, Any]:
         _validate_position(before=before, after=after)
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = _find_ycell_index(notebook.ycells, cell_id)
+        index = await self._writable_cell_index(room, cell_id, guard, removes_text=False)
         target = _resolve_insert_index(notebook.ycells, before=before, after=after)
         if target > index:
             target -= 1
@@ -277,15 +325,21 @@ class SharedNotebookAccessor:
             await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
 
-    async def clear_outputs(self, notebook_id: str, cell_id: str) -> dict[str, Any]:
+    async def clear_outputs(
+        self,
+        notebook_id: str,
+        cell_id: str,
+        *,
+        guard: WriteGuard | None = None,
+    ) -> dict[str, Any]:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = _find_ycell_index(notebook.ycells, cell_id)
-        _require_code(notebook.ycells[index])
-        cell = notebook.get_cell(index)
-        cell["outputs"] = []
-        cell["execution_count"] = None
-        notebook.set_cell(index, cell)
+        index = await self._writable_cell_index(room, cell_id, guard, removes_text=False)
+        ycell = notebook.ycells[index]
+        _require_code(ycell)
+        with ycell.doc.transaction():
+            ycell["outputs"].clear()
+            ycell["execution_count"] = None
         _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
         return await self.get_cell(notebook_id, cell_id)
@@ -354,6 +408,25 @@ class SharedNotebookAccessor:
         await server.start_room(room)
         server.add_room(room_id, room)
         return room
+
+    async def _writable_cell_index(
+        self,
+        room: DocumentRoom,
+        cell_id: str,
+        guard: WriteGuard | None,
+        *,
+        removes_text: bool,
+    ) -> int:
+        """Find the cell to change, once its guard has seen the text it holds now.
+
+        The caller must change it before it awaits: an edit could come in between."""
+        ycells = room._document.ycells
+        if guard is None:
+            return _find_ycell_index(ycells, cell_id)
+        await room._file.maybe_notify()
+        index = _find_ycell_index(ycells, cell_id)
+        guard.require_current(str(ycells[index]["source"]), removes_text=removes_text)
+        return index
 
     async def _save_room(self, room: DocumentRoom) -> None:
         save_task = room._save_to_disc()

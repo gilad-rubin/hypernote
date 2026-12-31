@@ -177,6 +177,15 @@ preserves `output_preview`; use
   `edit replace` changes source without running it; old outputs may remain until
   the following `exec`. For multi-line replacements, pipe the fixed source
   through stdin instead of using `-s`.
+- **An edit that is refused:** someone changed the cell since you last read it, or you
+  never read it. Nothing was written, and the error shows the cell's current text.
+  Read it, make your change to that text so theirs stays, and retry:
+  ```bash
+  uv run hypernote cat nb.ipynb --cell CELL_ID --full --brief
+  cat <<'EOF' | uv run hypernote edit replace nb.ipynb CELL_ID --brief
+  <their text with your change>
+  EOF
+  ```
 - **Plot and rich output inspection:** run the plotting cell with `ix`, save
   the rendered images to files, then read the saved files to literally see the
   result:
@@ -329,5 +338,6 @@ know exactly where to resume. Cells after the halt point were never inserted int
 9. Start the server with `hypernote setup serve` instead of hand-writing Jupyter flags.
 10. Skip large rich outputs such as `graph.visualize()` in agent automation unless the visualization is the point of the run. When it is the point, use `cat --save-images DIR` and read the saved image files instead of pulling base64 into context.
 11. Use unique notebook paths in smoke tests and demos.
-12. Move durable notes into `docs/` or `dev/`; keep `tmp/` disposable.
-13. Treat Hypernote jobs, runtime state, and cell attribution as ephemeral coordination state, not durable history.
+12. When several agents work in one notebook at the same time, give each its own `--actor-id NAME` (before the subcommand), so that one agent's read does not pass for another's.
+13. Move durable notes into `docs/` or `dev/`; keep `tmp/` disposable.
+14. Treat Hypernote jobs, runtime state, and cell attribution as ephemeral coordination state, not durable history.

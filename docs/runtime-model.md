@@ -24,6 +24,7 @@ Hypernote-owned control-plane state is intentionally ephemeral:
 - job records are for live coordination and recent status, not durable audit history
 - cell attribution currently lives in the same in-memory control plane
 - stopping a runtime, GC eviction, or restarting the server clears that control-plane state
+- what each actor last read of a cell is kept there too, but only a server restart clears it
 
 A runtime is stopped after an hour in which its kernel ran nothing, however it was
 opened: by a run, `runtime.ensure()`, `restart()` or `hypernote runtime ensure`. A
@@ -59,6 +60,7 @@ Hypernote rejects silent reuse. Stop or restart the runtime to pick up the new k
 ## Invariants
 
 - notebook edits and execution must use one logical document truth
+- a write never replaces or removes cell text that its writer has not read
 - a notebook has at most one Hypernote runtime: starts and stops of the same notebook wait for each other
 - open or closed JupyterLab tabs must not change correctness
 - opening a notebook mid-execution should show already-produced output immediately

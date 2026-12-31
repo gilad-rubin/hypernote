@@ -6,9 +6,21 @@ import asyncio
 import time
 import urllib.parse
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
+from jupyter_ydoc import YNotebook
+from pycrdt import (
+    YMessageType,
+    YSyncMessageType,
+    create_sync_message,
+    create_update_message,
+    handle_sync_message,
+)
+from tornado.httpclient import HTTPRequest
+from tornado.websocket import WebSocketClientConnection, websocket_connect
 
 
 def auth_headers(token: str = "") -> dict[str, str]:
@@ -65,6 +77,63 @@ def code_cell(cell_id: str, source: str) -> dict[str, Any]:
         "outputs": [],
         "source": source,
     }
+
+
+class LabTab:
+    """A person's open tab: its own copy of the notebook, synced over Jupyter's websocket."""
+
+    def __init__(self, socket: WebSocketClientConnection):
+        self.notebook = YNotebook()
+        self._socket = socket
+        self._synced = asyncio.Event()
+
+    async def follow(self) -> None:
+        while (message := await self._socket.read_message()) is not None:
+            if not isinstance(message, bytes) or message[0] != YMessageType.SYNC:
+                continue
+            reply = handle_sync_message(message[1:], self.notebook.ydoc)
+            if reply is not None:
+                await self._socket.write_message(reply, binary=True)
+            if message[1] == YSyncMessageType.SYNC_STEP2:
+                self._synced.set()
+
+    async def sync(self) -> None:
+        await self._socket.write_message(create_sync_message(self.notebook.ydoc), binary=True)
+        await asyncio.wait_for(self._synced.wait(), timeout=10)
+
+    async def type_at_end(self, cell_id: str, text: str) -> str:
+        """Type at the end of a cell, and return the text the cell then has in this tab."""
+        cell = next(cell for cell in self.notebook.ycells if cell["id"] == cell_id)
+        before = self.notebook.ydoc.get_state()
+        source = cell["source"]
+        source += text
+        keystrokes = create_update_message(self.notebook.ydoc.get_update(before))
+        await self._socket.write_message(keystrokes, binary=True)
+        return str(source)
+
+
+@asynccontextmanager
+async def open_lab_tab(base_url: str, token: str, path: str) -> AsyncIterator[LabTab]:
+    async with httpx.AsyncClient(base_url=base_url, headers=auth_headers(token)) as client:
+        response = await client.put(
+            f"/api/collaboration/session/{urllib.parse.quote(path)}",
+            json={"format": "json", "type": "notebook"},
+        )
+    response.raise_for_status()
+    session = response.json()
+    room = f"json:notebook:{session['fileId']}"
+    url = f"{base_url.replace('http', 'ws', 1)}/api/collaboration/room/{room}"
+    socket = await websocket_connect(
+        HTTPRequest(f"{url}?sessionId={session['sessionId']}", headers=auth_headers(token))
+    )
+    tab = LabTab(socket)
+    following = asyncio.create_task(tab.follow())
+    try:
+        await tab.sync()
+        yield tab
+    finally:
+        socket.close()
+        await following
 
 
 def build_lab_url(base_url: str, notebook_path: str, workspace: str, token: str = "") -> str:

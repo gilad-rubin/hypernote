@@ -14,6 +14,7 @@ from hypernote.errors import (
     InputNotExpectedError,
     NotebookNotFoundError,
     RuntimeUnavailableError,
+    StaleCellError,
 )
 from hypernote.sdk import (
     CellCollection,
@@ -57,6 +58,7 @@ __all__ = [
     "HypernoteError",
     "NotebookNotFoundError",
     "CellNotFoundError",
+    "StaleCellError",
     "RuntimeUnavailableError",
     "ExecutionTimeoutError",
     "InputNotExpectedError",
