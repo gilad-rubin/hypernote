@@ -582,6 +582,10 @@ def _open_notebook(page, server: LiveServer, notebook_path: str) -> None:
     page.wait_for_selector(".jp-Notebook", state="visible", timeout=30000)
 
 
+def _connect(server: LiveServer, notebook_path: str) -> hypernote.Notebook:
+    return hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+
+
 def _reopen_from_its_file(page, server: LiveServer, notebook_path: str):
     """Open the notebook in a new browser, after Jupyter has dropped its document."""
     browser = page.context.browser
@@ -616,7 +620,7 @@ def test_an_executed_cell_shows_its_interactive_output(
         code_cell("warm-up", "'warmed-up'"),
     )
     _open_notebook(page, server, notebook_path)
-    nb = hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+    nb = _connect(server, notebook_path)
     nb.cells.insert_code(SCRIPT_SOURCE, id="script", after="graph")
     _wait_for_cell(page, "drawn-by-script")
     nb.cells["warm-up"].run().wait(timeout=30)
@@ -657,7 +661,7 @@ def test_saved_output_stays_untrusted_when_another_cell_runs(
     _open_notebook(page, server, notebook_path)
     _assert_saved_output_is_inert(page)
 
-    nb = hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+    nb = _connect(server, notebook_path)
     nb.cells["graph"].run().wait(timeout=30)
     _wait_for_output(page, "graph-output-1")
     _assert_saved_output_is_inert(page)
@@ -671,7 +675,7 @@ def test_output_written_to_the_file_outside_jupyter_is_untrusted_in_an_open_tab(
     notebook_path = unique_notebook_path("hypernote-browser-outside")
     _write_notebook(live_server, notebook_path, code_cell("graph", IFRAME_SOURCE))
     _open_notebook(page, live_server, notebook_path)
-    nb = hypernote.connect(notebook_path, server=live_server.base_url, token=live_server.token)
+    nb = _connect(live_server, notebook_path)
     nb.cells["graph"].run().wait(timeout=30)
     _wait_for_output(page, "graph-output-1")
 
