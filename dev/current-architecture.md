@@ -95,6 +95,68 @@ escape hatch.
 Pure preview and MIME-size shaping lives in `hypernote.observation`, shared by
 the server and SDK. The CLI does not own a parallel summary contract.
 
+## Output trust
+
+An HTML output can run scripts in the page with the viewer's rights, and an `.ipynb`
+file can come from anyone. So JupyterLab strips iframes and scripts from an output,
+and hides widgets and JavaScript, unless its cell is trusted. Jupyter decides that in
+two places:
+
+- Its notary (`nbformat.sign.NotebookNotary`) signs a notebook on save if every code
+  cell is trusted or has only plain output. When the file is loaded, that signature
+  alone sets `metadata.trusted` on all its code cells; what the file itself says about
+  trust is ignored.
+- Running a cell trusts it, because the code already ran with the person's rights and
+  the output is no longer the file's.
+
+nbmodel 0.1.2 replaces JupyterLab's executor and leaves out the second part
+([datalayer/jupyter-server-nbmodel#91](https://github.com/datalayer/jupyter-server-nbmodel/issues/91)).
+Its cells then keep the notebook from being signed too. Hypernote adds it back in two
+halves:
+
+1. `trust_executed_cells` (`output_trust.py`) wraps nbmodel's `_get_ycell`, which its
+   worker calls for the cell it is about to run, whoever asked for the run. In one
+   transaction it drops the cell's old outputs and sets `metadata.trusted`. If trust
+   came first, an open tab would run a script saved in the file just before the run
+   replaces it.
+2. JupyterLab reads `metadata.trusted` only when it builds a cell, so a tab that is
+   already open would not notice. The `labextension/` plugin trusts an open cell when
+   the shared document does and the cell has no output, which is how that transaction
+   leaves it.
+
+The plugin never touches a cell that has output. Changing the trust of such a cell makes
+JupyterLab write its outputs back to the shared document, over newer ones, and twice
+when two tabs do it. So a tab that was offline while a cell ran shows its output
+stripped until the page is reloaded.
+
+A file can also change outside Jupyter while its notebook is open. Its signature no
+longer matches, so its cells load untrusted, but an open tab would show the new outputs
+with the trust the cell had. `trust_executed_cells` therefore also wraps
+`YNotebook._update_cell`: a cell that loses its trust is replaced in the shared document
+instead of updated, and the tab builds it again as untrusted.
+
+A cell that is running is not replaced. nbmodel writes to the same shared cell from
+`execution_state` `running` until `idle`, and a write to one that was replaced raises, so
+the job never ends and the next one never starts. Such a cell takes its source and
+metadata from the file, but keeps its type, outputs, count and trust, so an output that
+someone wrote to the file meanwhile is dropped.
+
+`execution_state` alone doesn't prove a run. A file can claim it, and a cell keeps it when
+its kernel goes away during a run that JupyterLab started. So this notebook's cell must
+also have an unfinished run in nbmodel's queue, as `document_cleanup.py` counts them, and
+the trust that its run gave it. Any other cell takes the file's outputs, untrusted.
+
+Nothing else becomes trusted. A saved output that did not run here stays stripped, and
+while one is left the notary does not sign the notebook. Reopened from its file, such a
+notebook is untrusted as a whole, the cells that did run included, until each cell with
+a rich output has run or the person chooses Trust Notebook.
+
+`labextension/` is plain JavaScript with no build step. `remoteEntry.js` is the module
+federation container that JupyterLab loads (`init` and `get`), and the wheel installs
+the folder under `share/jupyter/labextensions/hypernote`. That is a copy, also in an
+editable install, so run `uv sync --extra dev --reinstall-package hypernote` after you
+change it.
+
 ## Concurrent-actor model: subshells + route overrides
 
 The product invariant is that JupyterLab and Hypernote can both drive the

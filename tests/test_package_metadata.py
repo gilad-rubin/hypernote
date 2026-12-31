@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
+import json
 import sys
 import tomllib
-from importlib.metadata import metadata, packages_distributions, version
+from importlib.metadata import files, metadata, packages_distributions, version
 from pathlib import Path
 
 import yaml
@@ -84,3 +85,13 @@ def test_package_ships_its_types_and_its_license() -> None:
     assert package["License-Expression"] == "MIT"
     assert package.get_all("License-File") == ["LICENSE"]
     assert Path("LICENSE").read_text().startswith("MIT License")
+
+
+def test_package_ships_its_jupyterlab_extension() -> None:
+    extension = {
+        str(file).partition("share/jupyter/labextensions/hypernote/")[2]: file
+        for file in files("hypernote") or []
+    }
+    package = json.loads(extension["package.json"].read_text())
+
+    assert package["jupyterlab"]["_build"]["load"] in extension

@@ -20,8 +20,15 @@
   - subshell-aware execute, interrupt, and restart helpers
 - [src/hypernote/server/document_cleanup.py](../src/hypernote/server/document_cleanup.py)
   - keeps Jupyter from dropping a shared document that a run still writes to
+- [src/hypernote/server/output_trust.py](../src/hypernote/server/output_trust.py)
+  - marks a cell trusted when it runs on the server, until its file changes elsewhere
 - [src/hypernote/actor_ledger.py](../src/hypernote/actor_ledger.py)
   - actor attribution
+
+## JupyterLab extension
+
+- [labextension/static/remoteEntry.js](../labextension/static/remoteEntry.js)
+  - trusts a cell in an open tab when it runs on the server
 
 ## Release automation
 

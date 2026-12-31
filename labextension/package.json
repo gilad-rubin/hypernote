@@ -1,0 +1,18 @@
+{
+  "name": "hypernote",
+  "version": "1.0.0",
+  "description": "Trusts a cell in an open JupyterLab tab when it runs on the server.",
+  "homepage": "https://github.com/gilad-rubin/hypernote",
+  "license": "MIT",
+  "dependencies": {
+    "@jupyterlab/application": "^4.6.1",
+    "@jupyterlab/notebook": "^4.6.1"
+  },
+  "jupyterlab": {
+    "extension": true,
+    "_build": {
+      "load": "static/remoteEntry.js",
+      "extension": "./extension"
+    }
+  }
+}

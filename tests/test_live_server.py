@@ -683,6 +683,56 @@ def test_cell_ids_of_an_old_notebook_survive_a_change_to_its_file(live_server: L
     assert cells[0].id not in ids
 
 
+@pytest.mark.parametrize("planted", [None, "<script>fromTheFile()</script>"])
+async def test_a_running_cell_keeps_its_output_when_its_file_changes(
+    hypernote_api, jupyter_api, live_server: LiveServer, planted
+):
+    signal = live_server.root_dir / f"file-changed-{time.monotonic_ns()}"
+    path, notebook = await _notebook_with(
+        jupyter_api,
+        "hypernote-file-changed",
+        running=f"""import pathlib, time
+from IPython.display import HTML, display
+print("started", flush=True)
+while not pathlib.Path({str(signal)!r}).exists():
+    time.sleep(0.1)
+print("printed", flush=True)
+display(HTML("<b>displayed</b>"))
+"returned\"""",
+        other="1",
+    )
+    job = await _execute(hypernote_api, notebook, "running")
+    await _wait_for_cell_output(hypernote_api, notebook, "running")
+
+    file = live_server.root_dir / path
+    model = json.loads(file.read_text())
+    running, other = model["cells"]
+    other["source"] = "2"
+    if planted is not None:
+        output = {"output_type": "display_data", "metadata": {}, "data": {"text/html": planted}}
+        running.update(outputs=[output], metadata={"trusted": True})
+    file.write_text(json.dumps(model))
+    for _ in range(100):
+        response = await hypernote_api.get(f"{notebook}/cells/other")
+        if response.json()["cell"]["source"] == "2":
+            break
+        await asyncio.sleep(0.1)
+    signal.touch()
+
+    assert await _final_status(hypernote_api, job, timeout=15) == "succeeded"
+    following = await _execute(hypernote_api, notebook, "other")
+    assert await _final_status(hypernote_api, following, timeout=15) == "succeeded"
+    response = await hypernote_api.get(f"{notebook}/document")
+    running, other = response.json()["content"]["cells"]
+    assert running["outputs"][0]["text"] == ["started", "printed"]
+    assert [output["data"] for output in running["outputs"][1:]] == [
+        {"text/plain": "<IPython.core.display.HTML object>", "text/html": "<b>displayed</b>"},
+        {"text/plain": "'returned'"},
+    ]
+    assert running["metadata"]["trusted"] is True
+    assert other["outputs"][0]["data"] == {"text/plain": "2"}
+
+
 async def test_running_a_text_cell_is_refused_and_frees_the_queue(
     hypernote_api, jupyter_api, live_server: LiveServer
 ):

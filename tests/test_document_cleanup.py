@@ -10,6 +10,8 @@ from jupyter_server_nbmodel.execution_stack import NO_RESULT
 
 from hypernote.server.document_cleanup import DocumentInUseError, keep_documents_in_use
 
+NOTEBOOK, COPY = object(), object()
+
 
 def _server_with_one_run():
     results: dict[str, dict] = {"kernel": {}}
@@ -24,10 +26,14 @@ def _server_with_one_run():
         dropped.append(room.room_id)
 
     stack = SimpleNamespace(put=put, _ExecutionStack__execution_results=results)
-    server = SimpleNamespace(delete_room=delete_room)
-    keep_documents_in_use(stack, server, kernels)
+    rooms = {
+        "running": SimpleNamespace(_document=NOTEBOOK),
+        "other": SimpleNamespace(_document=COPY),
+    }
+    server = SimpleNamespace(delete_room=delete_room, rooms=rooms)
+    has_unfinished_run = keep_documents_in_use(stack, server, kernels)
     stack.put("kernel", "1", {"document_id": "running", "cell_id": "a"})
-    return server, results, kernels, dropped
+    return server, results, kernels, dropped, has_unfinished_run
 
 
 def _room(room_id: str, save: asyncio.Task | None = None) -> SimpleNamespace:
@@ -36,7 +42,10 @@ def _room(room_id: str, save: asyncio.Task | None = None) -> SimpleNamespace:
 
 @pytest.mark.parametrize("ending", ["result", "result fetched", "restart", "kernel shut down"])
 async def test_a_document_is_kept_until_its_run_ends(ending):
-    server, results, kernels, dropped = _server_with_one_run()
+    server, results, kernels, dropped, has_unfinished_run = _server_with_one_run()
+    assert has_unfinished_run(NOTEBOOK, "a")
+    assert not has_unfinished_run(NOTEBOOK, "b")
+    assert not has_unfinished_run(COPY, "a")
     with pytest.raises(DocumentInUseError):
         await server.delete_room(room=_room("running"))
     await server.delete_room(room=_room("other"))
@@ -51,12 +60,13 @@ async def test_a_document_is_kept_until_its_run_ends(ending):
     else:
         kernels.clear()
 
+    assert not has_unfinished_run(NOTEBOOK, "a")
     await server.delete_room(room=_room("running"))
     assert dropped == ["other", "running"]
 
 
 async def test_a_document_is_kept_until_its_save_ends():
-    server, _, _, dropped = _server_with_one_run()
+    server, _, _, dropped, _ = _server_with_one_run()
     written = asyncio.Event()
     save = asyncio.create_task(written.wait())
     with pytest.raises(DocumentInUseError):

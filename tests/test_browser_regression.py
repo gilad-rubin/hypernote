@@ -544,6 +544,169 @@ def test_an_unused_document_is_dropped_after_the_last_tab_closes(
     )
 
 
+SAVED_HTML = (
+    "<b>saved-output</b><iframe srcdoc='<p>saved</p>'></iframe>"
+    "<script>window.savedScriptRan = true</script>"
+)
+IFRAME_SOURCE = """\
+from IPython.display import HTML
+runs = globals().get("runs", 0) + 1
+HTML(f"<b>graph-output-{runs}</b><iframe srcdoc='<p>graph</p>'></iframe>")"""
+SCRIPT_SOURCE = """\
+from IPython.display import HTML
+HTML(
+    "<b id='target'>script-output</b><script>"
+    "document.getElementById('target').textContent = 'drawn-by-script'</script>"
+)"""
+
+
+def _cell_with_saved_output(cell_id: str, source: str) -> dict:
+    """A cell whose file asks for the trust that only Jupyter's signature gives."""
+    output = {"output_type": "display_data", "metadata": {}, "data": {"text/html": SAVED_HTML}}
+    return {**code_cell(cell_id, source), "metadata": {"trusted": True}, "outputs": [output]}
+
+
+def _write_notebook(server: LiveServer, notebook_path: str, *cells: dict) -> None:
+    """Write the file past Jupyter, which therefore never signed it."""
+    content = notebook_model(*cells)["content"]
+    (server.root_dir / notebook_path).write_text(json.dumps(content))
+
+
+def _open_notebook(page, server: LiveServer, notebook_path: str) -> None:
+    page.goto(
+        build_lab_url(
+            server.base_url, notebook_path, unique_workspace("trust"), server.token
+        ),
+        wait_until="domcontentloaded",
+    )
+    page.wait_for_selector(".jp-Notebook", state="visible", timeout=30000)
+
+
+def _connect(server: LiveServer, notebook_path: str) -> hypernote.Notebook:
+    return hypernote.connect(notebook_path, server=server.base_url, token=server.token)
+
+
+def _reopen_from_its_file(page, server: LiveServer, notebook_path: str):
+    """Open the notebook in a new browser, after Jupyter has dropped its document."""
+    browser = page.context.browser
+    page.close()
+    _wait_for_condition(lambda: _document_was_dropped(server, notebook_path), timeout=15)
+    reopened = browser.new_context(viewport={"width": 1440, "height": 960}).new_page()
+    _open_notebook(reopened, server, notebook_path)
+    return reopened
+
+
+def _wait_for_output(page, text: str):
+    output = page.locator(".jp-OutputArea-output").filter(has_text=text).first
+    output.wait_for(timeout=30000)
+    return output
+
+
+def _assert_saved_output_is_inert(page) -> None:
+    assert _wait_for_output(page, "saved-output").locator("iframe").count() == 0
+    assert not page.evaluate("window.savedScriptRan")
+
+
+@pytest.mark.parametrize("runner", ["agent", "person"])
+def test_an_executed_cell_shows_its_interactive_output(
+    page, quick_cleanup_server: LiveServer, runner
+):
+    server = quick_cleanup_server
+    notebook_path = unique_notebook_path("hypernote-browser-trust")
+    _write_notebook(
+        server,
+        notebook_path,
+        _cell_with_saved_output("graph", IFRAME_SOURCE),
+        code_cell("warm-up", "'warmed-up'"),
+    )
+    _open_notebook(page, server, notebook_path)
+    nb = _connect(server, notebook_path)
+    nb.cells.insert_code(SCRIPT_SOURCE, id="script", after="graph")
+    _wait_for_cell(page, "drawn-by-script")
+    nb.cells["warm-up"].run().wait(timeout=30)
+    _wait_for_output(page, "warmed-up")
+    _assert_saved_output_is_inert(page)
+
+    if runner == "agent":
+        nb.cells["graph"].run().wait(timeout=30)
+        nb.cells["script"].run().wait(timeout=30)
+    else:
+        page.locator(".jp-CodeCell").first.locator(".cm-content").click()
+        page.keyboard.press("Shift+Enter")
+        page.keyboard.press("Shift+Enter")
+
+    assert _wait_for_output(page, "graph-output-1").locator("iframe").count() == 1
+    _wait_for_output(page, "drawn-by-script")
+    assert not page.evaluate("window.savedScriptRan")
+
+    reopened = _reopen_from_its_file(page, server, notebook_path)
+    assert _wait_for_output(reopened, "graph-output-1").locator("iframe").count() == 1
+    _wait_for_output(reopened, "drawn-by-script")
+
+    nb.cells["graph"].run().wait(timeout=30)
+    assert _wait_for_output(reopened, "graph-output-2").locator("iframe").count() == 1
+
+
+def test_saved_output_stays_untrusted_when_another_cell_runs(
+    page, quick_cleanup_server: LiveServer
+):
+    server = quick_cleanup_server
+    notebook_path = unique_notebook_path("hypernote-browser-untrusted")
+    _write_notebook(
+        server,
+        notebook_path,
+        _cell_with_saved_output("saved", "1"),
+        code_cell("graph", IFRAME_SOURCE),
+    )
+    _open_notebook(page, server, notebook_path)
+    _assert_saved_output_is_inert(page)
+
+    nb = _connect(server, notebook_path)
+    nb.cells["graph"].run().wait(timeout=30)
+    _wait_for_output(page, "graph-output-1")
+    _assert_saved_output_is_inert(page)
+
+    _assert_saved_output_is_inert(_reopen_from_its_file(page, server, notebook_path))
+
+
+def test_output_written_to_the_file_outside_jupyter_is_untrusted_in_an_open_tab(
+    page, live_server: LiveServer
+):
+    notebook_path = unique_notebook_path("hypernote-browser-outside")
+    _write_notebook(live_server, notebook_path, code_cell("graph", IFRAME_SOURCE))
+    _open_notebook(page, live_server, notebook_path)
+    nb = _connect(live_server, notebook_path)
+    nb.cells["graph"].run().wait(timeout=30)
+    _wait_for_output(page, "graph-output-1")
+
+    _write_notebook(live_server, notebook_path, _cell_with_saved_output("graph", IFRAME_SOURCE))
+
+    _assert_saved_output_is_inert(page)
+    assert [output["data"]["text/html"] for output in nb.cells["graph"].outputs] == [SAVED_HTML]
+
+
+def test_trusting_a_notebook_in_one_tab_leaves_its_output_as_it_is(
+    page, live_server: LiveServer
+):
+    notebook_path = unique_notebook_path("hypernote-browser-tabs")
+    _write_notebook(live_server, notebook_path, _cell_with_saved_output("saved", "1"))
+    other_tabs = [page.context.new_page() for _ in range(2)]
+    for tab in (page, *other_tabs):
+        _open_notebook(tab, live_server, notebook_path)
+        _assert_saved_output_is_inert(tab)
+
+    page.bring_to_front()
+    page.keyboard.press("Control+Shift+C")
+    page.locator(".lm-CommandPalette-input").fill("Trust Notebook")
+    page.keyboard.press("Enter")
+    page.locator(".jp-Dialog .jp-mod-accept").click()
+    _wait_for_condition(lambda: page.evaluate("window.savedScriptRan"), timeout=10)
+    page.wait_for_timeout(2000)
+
+    saved = _connect(live_server, notebook_path).cells["saved"].outputs
+    assert [output["data"]["text/html"] for output in saved] == [SAVED_HTML]
+
+
 def _wait_for_cell(page, cell_label: str):
     locator = page.locator(".jp-CodeCell").filter(has_text=cell_label).last
     locator.wait_for(timeout=30000)
