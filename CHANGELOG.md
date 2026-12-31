@@ -16,6 +16,9 @@ All notable changes to this project will be documented in this file.
   cell runs, whoever runs it, and still shows when the notebook is opened again.
   Before, it stayed empty until you chose Trust Notebook. Output saved in a notebook
   file that did not run here stays untrusted.
+- A cell keeps all its output when its notebook file changes outside Jupyter while it
+  runs. Before, printed output could be lost, and the job and every later one could
+  wait for ever.
 
 ## 0.7.0 - 2026-12-27
 

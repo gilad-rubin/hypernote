@@ -53,11 +53,11 @@ class HypernoteExtension(ExtensionApp):
         """Validate the pinned nbmodel contract and prepare it for runs from any client."""
         execution_stack = self._execution_stack()
         ydoc_ext = _get_extension_instance(serverapp, YDOC_EXTENSION_NAME)
-        keep_documents_in_use(
+        has_unfinished_run = keep_documents_in_use(
             execution_stack, ydoc_ext.ywebsocket_server, self.settings["kernel_manager"]
         )
         connect_before_first_run(execution_stack, self.settings["kernel_manager"])
-        trust_executed_cells()
+        trust_executed_cells(has_unfinished_run)
         # Override Jupyter Server's default kernel-interrupt + restart routes before
         # anyone can use them. Insert at index 0 of the wildcard router so our rule
         # matches before the default handler.

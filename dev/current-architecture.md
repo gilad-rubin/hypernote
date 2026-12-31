@@ -135,6 +135,17 @@ with the trust the cell had. `trust_executed_cells` therefore also wraps
 `YNotebook._update_cell`: a cell that loses its trust is replaced in the shared document
 instead of updated, and the tab builds it again as untrusted.
 
+A cell that is running is not replaced. nbmodel writes to the same shared cell from
+`execution_state` `running` until `idle`, and a write to one that was replaced raises, so
+the job never ends and the next one never starts. Such a cell takes its source and
+metadata from the file, but keeps its type, outputs, count and trust, so an output that
+someone wrote to the file meanwhile is dropped.
+
+`execution_state` alone doesn't prove a run. A file can claim it, and a cell keeps it when
+its kernel goes away during a run that JupyterLab started. So this notebook's cell must
+also have an unfinished run in nbmodel's queue, as `document_cleanup.py` counts them, and
+the trust that its run gave it. Any other cell takes the file's outputs, untrusted.
+
 Nothing else becomes trusted. A saved output that did not run here stays stripped, and
 while one is left the notary does not sign the notebook. Reopened from its file, such a
 notebook is untrusted as a whole, the cells that did run included, until each cell with

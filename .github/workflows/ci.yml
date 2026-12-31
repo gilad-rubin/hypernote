@@ -92,5 +92,6 @@ jobs:
           assert extensions, "Hypernote Jupyter server extension entry point is missing"
           shipped = [str(file) for file in metadata.files("hypernote")]
           assert any(name.endswith("labextensions/hypernote/static/remoteEntry.js") for name in shipped), shipped
+          assert any(name.endswith("labextensions/hypernote/package.json") for name in shipped), shipped
           print(hypernote.__file__)
           PY
