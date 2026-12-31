@@ -82,7 +82,7 @@ class WriteGuard:
         if self.last_read_hash is None and not (removes_text and source):
             return
         reason = (
-            f"'{self.actor_id}' has not read cell '{self.cell_id}' since this server started"
+            f"'{self.actor_id}' has not read all of cell '{self.cell_id}' since this server started"
             if self.last_read_hash is None
             else f"Cell '{self.cell_id}' changed after '{self.actor_id}' last read all of it"
         )

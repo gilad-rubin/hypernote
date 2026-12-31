@@ -160,12 +160,13 @@ inserts and edits count as reads, so editing the same cell again needs none.
 
 What counts as a read is the text a command prints:
 
-- `cat` and `status` count for the cells they list. Without `--full` they show the first
-  120 characters of a longer source, and that is not enough once the cell has changed
+- `cat` and `status` count for the cells they show whole. Without `--full` they clip a
+  source longer than 120 characters, and a clipped read never counts: read a long cell
+  with `--full` before you replace or delete it
 - `cat --output`, `cat --mime`, `status --brief` and `exec` do not show source and
   do not count
-- `edit replace` and `edit delete` are also refused on a cell with text that you never
-  read since the server started
+- `edit replace` and `edit delete` are also refused on a cell with text that you have not
+  read in full since the server started
 
 Reads are kept per `--actor-id`, `cli-agent` unless you set it. Agents that work in one
 notebook at the same time should each pass their own, since the server takes one id for

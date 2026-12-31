@@ -240,15 +240,19 @@ class NotebookReadsHandler(BaseHypernoteHandler):
         notebook_id = self.decode_notebook_id(notebook_id)
         actor_id, _ = self.get_actor()
         orch = await self.get_orch()
+        malformed = tornado.web.HTTPError(
+            400, reason="cells must list an id, source_hash and complete for each cell"
+        )
         try:
-            reads = [
-                (read["id"], read["source_hash"], read["complete"])
-                for read in self.get_json_body()["cells"]
-            ]
+            cells = self.get_json_body()["cells"]
+            reads = [(read["id"], read["source_hash"], read["complete"]) for read in cells]
         except (KeyError, TypeError) as exc:
-            raise tornado.web.HTTPError(
-                400, reason="cells must list an id, source_hash and complete for each cell"
-            ) from exc
+            raise malformed from exc
+        if not isinstance(cells, list) or not all(
+            isinstance(cell_id, str) and isinstance(source_hash, str) and isinstance(complete, bool)
+            for cell_id, source_hash, complete in reads
+        ):
+            raise malformed
         for cell_id, source_hash, complete in reads:
             await orch.ledger.record_cell_read(
                 notebook_id, actor_id, cell_id, source_hash, complete=complete

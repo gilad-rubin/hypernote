@@ -322,10 +322,10 @@ class MemoryLedger:
     ) -> None:
         """Record the version of a cell's text that an actor was shown or wrote.
 
-        A clipped read never replaces a record: it may have hidden what changed."""
+        A clipped read is not recorded: the writer has not seen the rest of the text."""
         key = (notebook_id, actor_id, cell_id)
         async with self._lock:
-            if complete or key not in self._cell_reads:
+            if complete:
                 self._cell_reads[key] = source_hash
 
     async def get_cell_read(

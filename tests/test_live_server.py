@@ -17,7 +17,8 @@ from jupyter_client import AsyncKernelClient, find_connection_file
 import hypernote
 from hypernote import ChangeKind, HypernoteError
 from hypernote.cli.main import cli
-from tests.conftest import LiveServer
+from hypernote.observation import hash_text
+from tests.conftest import LiveServer, _running_server
 from tests.helpers import (
     auth_headers,
     await_job,
@@ -1032,6 +1033,7 @@ async def test_first_lab_and_hypernote_runs_that_start_together_keep_their_outpu
 
 
 WRITES = ["replace", "delete", "move", "clear-outputs"]
+LONG_SOURCE = "\n".join(f"value_{line} = {line}" for line in range(30))
 
 
 def _run_cli(live_server: LiveServer, *arguments: str, actor: str = "cli-agent"):
@@ -1186,8 +1188,7 @@ async def test_a_write_is_refused_whoever_changed_the_cell(
 async def test_only_seeing_the_whole_text_counts_as_reading_it(
     jupyter_api, live_server: LiveServer
 ):
-    long_source = "\n".join(f"value_{line} = {line}" for line in range(30))
-    path, _ = await _notebook_with(jupyter_api, "stale-write", step=long_source, other="2")
+    path, _ = await _notebook_with(jupyter_api, "stale-write", step=LONG_SOURCE, other="2")
     agent = CliAgent(live_server, path)
     await asyncio.to_thread(agent.read, "step")
 
@@ -1212,6 +1213,89 @@ async def test_only_seeing_the_whole_text_counts_as_reading_it(
 
         assert (await asyncio.to_thread(agent.run, "cat", path, "--full")).exit_code == 0
         assert await asyncio.to_thread(agent.write, "replace", "step") is None
+
+
+async def test_a_clipped_read_after_a_restart_does_not_allow_a_write(tmp_path):
+    path = "restart.ipynb"
+    content = notebook_model(code_cell("step", LONG_SOURCE))["content"]
+    (tmp_path / path).write_text(json.dumps(content))
+    with _running_server(tmp_path) as server:
+        await asyncio.to_thread(CliAgent(server, path).read, "step")
+
+    with _running_server(tmp_path) as server:
+        agent = CliAgent(server, path)
+        async with open_lab_tab(server.base_url, server.token, path) as tab:
+            typed = await tab.type_at_end("step", "\n# typed by a person")
+            await _wait_until_saved(server, path, {"step": typed})
+
+            for _ in range(2):
+                refusal = await asyncio.to_thread(agent.write, "replace", "step")
+                assert _live_texts(server, path) == _saved_texts(server, path) == {"step": typed}
+                assert refusal is not None
+                assert typed in refusal
+                clipped = await asyncio.to_thread(agent.run, "cat", path)
+                assert clipped.exit_code == 0, clipped.output
+                assert "# typed by a person" not in clipped.output
+
+            assert await asyncio.to_thread(agent.read, "step") == typed
+            assert await asyncio.to_thread(agent.write, "replace", "step") is None
+            assert _live_texts(server, path) == {"step": "print('agent')"}
+
+
+@pytest.mark.parametrize("operation", ["replace", "delete"])
+@pytest.mark.parametrize("command", ["cat", "status"])
+async def test_a_new_actor_that_saw_a_clipped_cell_has_not_read_it(
+    jupyter_api, live_server: LiveServer, command, operation
+):
+    source = f"{LONG_SOURCE}\n# typed by a person"
+    path, _ = await _notebook_with(jupyter_api, "clipped-read", step=source, other="2")
+    agent = CliAgent(live_server, path, actor="newcomer")
+    clipped = await asyncio.to_thread(agent.run, command, path)
+    assert clipped.exit_code == 0, clipped.output
+    assert "# typed by a person" not in clipped.output
+
+    refusal = await asyncio.to_thread(agent.write, operation, "step")
+
+    assert _live_texts(live_server, path) == {"step": source, "other": "2"}
+    assert refusal is not None
+    assert source in refusal
+    assert await asyncio.to_thread(agent.write, operation, "other") is None
+    await asyncio.to_thread(agent.read, "step")
+    assert await asyncio.to_thread(agent.write, operation, "step") is None
+
+
+@pytest.mark.parametrize("cell_id", ["reads", "document", "cells"])
+async def test_a_cell_may_be_named_like_a_notebook_route(
+    jupyter_api, live_server: LiveServer, cell_id
+):
+    path, _ = await _notebook_with(jupyter_api, "route-names", **{cell_id: "1", "other": "2"})
+    agent = HttpAgent(live_server, path)
+    shown = {"id": "other", "source_hash": hash_text("2"), "complete": True}
+    recorded = agent.client.post("/reads", json={"cells": [shown]})
+    assert recorded.raise_for_status().json() == {"recorded": 1}
+    assert agent.write("replace", "other", "3") is None
+
+    assert agent.read(cell_id) == "1"
+    assert agent.write("replace", cell_id, "4") is None
+    assert _live_texts(live_server, path) == {cell_id: "4", "other": "3"}
+    assert agent.write("delete", cell_id) is None
+    assert _live_texts(live_server, path) == {"other": "3"}
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [{"id": ["step"]}, {"id": {}}, {"source_hash": ["hash"]}, {"complete": "no"}, None],
+)
+async def test_malformed_reads_are_refused_and_record_nothing(
+    jupyter_api, live_server: LiveServer, malformed
+):
+    path, _ = await _notebook_with(jupyter_api, "malformed-reads", step="1", other="2")
+    agent = HttpAgent(live_server, path)
+    read = {"id": "step", "source_hash": hash_text("1"), "complete": True}
+    cells = {} if malformed is None else [read, {**read, **malformed}]
+
+    assert agent.client.post("/reads", json={"cells": cells}).status_code == 400
+    assert agent.write("replace", "step") == "1"
 
 
 async def test_replacing_a_cell_nobody_read_is_refused_with_its_text(

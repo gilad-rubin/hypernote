@@ -79,8 +79,8 @@ Jupyter shared document + kernel/session primitives
   that changes a cell must pass a `WriteGuard` to it
 - a read is what a client showed, not what it fetched. A plain `GET` counts; the SDK and
   CLI send `peek=1` for their own lookups, such as the one `nb.cells[id]` makes right
-  before a write, and report what they showed to `POST .../reads`. A clipped read never
-  moves a record, since the clip may hide the change
+  before a write, and report what they showed to `POST .../reads`. A clipped read is
+  never recorded, not even as an actor's first, since the clip may hide someone's text
 - an accepted replace or clear rewrites the cell in place. Swapping it for a new one
   would drop keystrokes that are still on their way from an open tab
 

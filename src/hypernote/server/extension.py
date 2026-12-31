@@ -201,6 +201,11 @@ class HypernoteExtension(ExtensionApp):
             [
                 (r"/hypernote/api/diagnostics", ServerDiagnosticsHandler, diagnostics_kwargs),
                 (
+                    r"/hypernote/api/notebooks/(?P<notebook_id>.+)/cells/(?P<cell_id>[^/]+)",
+                    NotebookCellHandler,
+                    kwargs,
+                ),
+                (
                     r"/hypernote/api/notebooks/(?P<notebook_id>.+)/document",
                     NotebookDocumentHandler,
                     kwargs,
@@ -211,16 +216,6 @@ class HypernoteExtension(ExtensionApp):
                     kwargs,
                 ),
                 (
-                    r"/hypernote/api/notebooks/(?P<notebook_id>.+)/reads",
-                    NotebookReadsHandler,
-                    kwargs,
-                ),
-                (
-                    r"/hypernote/api/notebooks/(?P<notebook_id>.+)/cells/(?P<cell_id>[^/]+)",
-                    NotebookCellHandler,
-                    kwargs,
-                ),
-                (
                     r"/hypernote/api/notebooks/(?P<notebook_id>.+)/cells/(?P<cell_id>[^/]+)/move",
                     NotebookCellMoveHandler,
                     kwargs,
@@ -228,6 +223,11 @@ class HypernoteExtension(ExtensionApp):
                 (
                     r"/hypernote/api/notebooks/(?P<notebook_id>.+)/cells/(?P<cell_id>[^/]+)/clear-outputs",
                     NotebookCellClearOutputsHandler,
+                    kwargs,
+                ),
+                (
+                    r"/hypernote/api/notebooks/(?P<notebook_id>.+)/reads",
+                    NotebookReadsHandler,
                     kwargs,
                 ),
                 (r"/hypernote/api/notebooks/(?P<notebook_id>.+)/execute", ExecuteHandler, kwargs),

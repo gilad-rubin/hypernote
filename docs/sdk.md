@@ -90,9 +90,9 @@ except hypernote.StaleCellError:
 `cell.source`, `cell.to_dict()`, `nb.status()` and `nb.diff()` count as reads of the
 cells they return. `nb.cells["id"]` alone, iteration, `cell.outputs` and `nb.snapshot()`
 do not. A status without `full` or `full_source` clips a long source, and a clipped read
-does not clear a change. `replace` and `delete` also refuse a cell with text that was
-never read since the server started. Give scripts that share a notebook their own
-`actor_id` in `connect(...)`.
+never counts: read `cell.source` first. `replace` and `delete` also refuse a cell with
+text that was not read in full since the server started. Give scripts that share a
+notebook their own `actor_id` in `connect(...)`.
 
 Only code cells have outputs and run: `clear_outputs()`, `run()` and `nb.run(id)`
 raise `HypernoteError` for a markdown or raw cell.
