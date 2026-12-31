@@ -28,6 +28,7 @@ uv run python -m pytest -q
   - open-tab cell appearance
   - streaming output while running
   - late-open visibility of already-produced output
+  - interactive output of an executed cell, and saved output that must stay untrusted
   - assume the `dev` install tier
 
 ## Rules

@@ -30,6 +30,7 @@ from hypernote.server.handlers import (
     SendStdinHandler,
     ServerDiagnosticsHandler,
 )
+from hypernote.server.output_trust import trust_executed_cells
 from hypernote.server.subshell import connect_before_first_run, validate_nbmodel_internals
 
 NBMODEL_EXTENSION_NAME = "jupyter_server_nbmodel"
@@ -56,6 +57,7 @@ class HypernoteExtension(ExtensionApp):
             execution_stack, ydoc_ext.ywebsocket_server, self.settings["kernel_manager"]
         )
         connect_before_first_run(execution_stack, self.settings["kernel_manager"])
+        trust_executed_cells()
         # Override Jupyter Server's default kernel-interrupt + restart routes before
         # anyone can use them. Insert at index 0 of the wildcard router so our rule
         # matches before the default handler.

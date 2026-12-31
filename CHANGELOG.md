@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 - JupyterLab's Restart, and the automatic restart after a crash, free a notebook whose
   cell was running even if Hypernote never ran a cell in it. Before, later cells
   could wait for ever.
+- Interactive output, such as an iframe, a script or a widget, shows as soon as its
+  cell runs, whoever runs it, and still shows when the notebook is opened again.
+  Before, it stayed empty until you chose Trust Notebook. Output saved in a notebook
+  file that did not run here stays untrusted.
 
 ## 0.7.0 - 2026-12-27
 
