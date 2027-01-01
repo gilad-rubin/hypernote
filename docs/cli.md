@@ -142,6 +142,36 @@ keep `mime_bundles` and `saved_images` while dropping the summary and hints.
 - summarized rich outputs include `data_sizes` character counts by MIME type,
   so a large `text/html` or image payload is visible before an explicit raw read
 
+## Editing a cell someone else may have changed
+
+`edit replace`, `edit delete`, `edit move` and `edit clear-outputs` are refused when
+the cell's text changed since you last read it, whoever changed it: a person in
+JupyterLab, another agent, or an edit to the file. Nothing is written, the command exits
+`1`, and stderr shows the cell's current text:
+
+```text
+Error: Cell 'step-1' changed after 'cli-agent' last read all of it, so nothing was written. Read it with `hypernote cat nb.ipynb --cell step-1 --full` or `nb.cells['step-1'].source`, make your change to that text, and retry.
+Current text of cell 'step-1':
+x = 1  # a person's note
+```
+
+Repeating the refused command is refused again: only a new read clears it. Your own
+inserts and edits count as reads, so editing the same cell again needs none.
+
+What counts as a read is the text a command prints:
+
+- `cat` and `status` count for the cells they show whole. Without `--full` they clip a
+  source longer than 120 characters, and a clipped read never counts: read a long cell
+  with `--full` before you replace or delete it
+- `cat --output`, `cat --mime`, `status --brief` and `exec` do not show source and
+  do not count
+- `edit replace` and `edit delete` are also refused on a cell with text that you have not
+  read in full since the server started
+
+Reads are kept per `--actor-id`, `cli-agent` unless you set it. Agents that work in one
+notebook at the same time should each pass their own, since the server takes one id for
+one reader.
+
 ## Command intent
 
 - prefer `hypernote` with no subcommand to orient yourself before taking action

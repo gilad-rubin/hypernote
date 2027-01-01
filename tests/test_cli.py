@@ -432,6 +432,7 @@ class FakeNotebook:
         self.created_jobs: list[FakeJob] = []
         self.next_job_transitions: list[list[dict]] = []
         self.status_full_args: list[bool] = []
+        self.recorded_reads: list[tuple[list[str], bool]] = []
         self.interrupted = False
         self.restarted = False
 
@@ -470,6 +471,11 @@ class FakeNotebook:
 
     def diff(self, *, snapshot, full: bool = False) -> FakeNotebookStatus:  # noqa: ARG002
         return FakeNotebookStatus(self, diff=True, full=full)
+
+    def _record_reads(
+        self, status: FakeNotebookStatus, cell_ids: list[str], *, full_source: bool
+    ) -> None:
+        self.recorded_reads.append((cell_ids, full_source))
 
 
 @pytest.fixture
@@ -2289,3 +2295,33 @@ def test_job_await_timeout_surfaces_recovery_hint(runner, fake_notebooks, monkey
     assert "last status: running" in result.output
     assert "hypernote job get job-1" in result.output
     assert "hypernote cat demo.ipynb --no-outputs" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "recorded"),
+    [
+        ("cat", [(["cell-a", "cell-b"], False)]),
+        ("cat --cell cell-b --full", [(["cell-b"], True)]),
+        ("cat --output cell-b", []),
+        ("cat --mime cell-b", []),
+        ("status", [(["cell-a", "cell-b"], False)]),
+        ("status --query beta", [(["cell-b"], False)]),
+        ("status --brief", []),
+        ("diff --snapshot snap-123 --full", [(["cell-a", "cell-b"], True)]),
+        ("diff --snapshot snap-123 --human", []),
+        ("exec cell-b", []),
+    ],
+)
+def test_only_cells_whose_text_a_command_prints_count_as_read(
+    runner, fake_notebooks, monkeypatch, command, recorded
+):
+    monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.cells.insert_code("alpha", id="cell-a")
+    nb.cells.insert_code("beta", id="cell-b")
+    name, *options = command.split()
+
+    result = runner.invoke(cli, [name, "demo.ipynb", *options])
+
+    assert result.exit_code == 0, result.output
+    assert nb.recorded_reads == recorded

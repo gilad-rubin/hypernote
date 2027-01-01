@@ -74,6 +74,26 @@ same ids. Reading leaves the file as it is; the first edit or run saves it as 4.
 - `run()`
 - `to_dict()`
 
+`replace`, `delete`, `move` and `clear_outputs` raise `StaleCellError`, and change
+nothing, when the cell's text is not what this `actor_id` last read or wrote. Its
+`current_source` is the text the cell has now:
+
+```python
+cell = nb.cells["step-1"]
+draft = cell.source
+try:
+    cell.replace(draft.replace("x = 1", "x = 2"))
+except hypernote.StaleCellError:
+    cell.replace(cell.source.replace("x = 1", "x = 2"))
+```
+
+`cell.source`, `cell.to_dict()`, `nb.status()` and `nb.diff()` count as reads of the
+cells they return. `nb.cells["id"]` alone, iteration, `cell.outputs` and `nb.snapshot()`
+do not. A status without `full` or `full_source` clips a long source, and a clipped read
+never counts: read `cell.source` first. `replace` and `delete` also refuse a cell with
+text that was not read in full since the server started. Give scripts that share a
+notebook their own `actor_id` in `connect(...)`.
+
 Only code cells have outputs and run: `clear_outputs()`, `run()` and `nb.run(id)`
 raise `HypernoteError` for a markdown or raw cell.
 
@@ -215,6 +235,7 @@ bundles = status.cell(cell.id).output_mime_bundles()
 - `HypernoteError`
 - `NotebookNotFoundError`
 - `CellNotFoundError`
+- `StaleCellError`
 - `RuntimeUnavailableError`
 - `ExecutionTimeoutError`
 - `InputNotExpectedError`

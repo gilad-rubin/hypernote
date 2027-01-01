@@ -4,8 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- `edit replace` and `edit delete`, and the SDK and HTTP calls behind them, need the
+  writer to have read a cell that has text, or to have written it, since the server
+  started. Before, a cell nobody had read could be overwritten unseen.
+- Sending `GET .../cells`, `.../cells/ID` or `.../document` counts as reading the cells
+  it returns. A client that does not show them adds `peek=1`, and reports what it did
+  show to `POST .../reads`.
+
 ### Fixed
 
+- An agent can no longer overwrite what someone typed in a cell since the agent last
+  read it. Replacing, deleting or moving such a cell, or clearing its outputs, is
+  refused with the cell's current text and changes nothing, whoever changed the cell:
+  a person in JupyterLab, another agent or an edit to the file. The CLI exits 1, the
+  SDK raises `StaleCellError`, and HTTP answers 409 with `current_source`.
+- Replacing a cell's source or clearing its outputs keeps what a person is typing in
+  that cell at the same moment. Before, the whole cell was swapped for a new one.
 - A cell run in JupyterLab right after its kernel started or restarted keeps all its
   output. Before, the first lines could be missing, or the cell could show nothing
   and never finish.

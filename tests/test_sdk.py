@@ -30,6 +30,7 @@ def _make_transport():
     state = {
         "notebooks": {},
         "jobs": {},
+        "reads": [],
         "job_counter": 0,
         "runtime": {
             "state": "stopped",
@@ -180,6 +181,10 @@ def _make_transport():
                 cell["outputs"] = []
                 cell["execution_count"] = None
                 return httpx.Response(200, request=request, json={"cell": cell})
+
+        if path.endswith("/reads") and method == "POST":
+            state["reads"].append(json.loads(request.content.decode())["cells"])
+            return httpx.Response(200, request=request, json={"recorded": 1})
 
         if path.endswith("/runtime") and method == "GET":
             return httpx.Response(200, request=request, json=state["runtime"])
@@ -431,6 +436,8 @@ def test_summary_reads_use_cells_endpoint_and_preserve_exact_output_hashes():
             )
         if request.url.path.endswith("/runtime"):
             return httpx.Response(200, request=request, json={"state": "stopped"})
+        if request.url.path.endswith("/reads"):
+            return httpx.Response(200, request=request, json={"recorded": 1})
         raise AssertionError(f"Unhandled request: {request.method} {request.url}")
 
     nb = hypernote.connect(
@@ -1012,3 +1019,25 @@ def test_save_image_outputs_skips_empty_payloads(tmp_path):
     # Whitespace-only payload writes no 0-byte file.
     assert saved == []
     assert list((tmp_path / "blank").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "read_whole"),
+    [
+        ({}, {"short": True, "long": False}),
+        ({"full_source": True}, {"short": True, "long": True}),
+        ({"full": True}, {"short": True, "long": True}),
+    ],
+    ids=["preview", "full-source", "full"],
+)
+def test_status_reports_which_cells_it_returned_whole(options, read_whole):
+    state, transport = _make_transport()
+    nb = hypernote.connect("tmp/sdk.ipynb", create=True, server="http://test", transport=transport)
+    nb.cells.insert_code("x = 1", id="short")
+    nb.cells.insert_code(LONG_SOURCE, id="long")
+
+    nb.status(**options)
+
+    (reads,) = state["reads"]
+    assert {read["id"]: read["complete"] for read in reads} == read_whole
+    assert reads[1]["source_hash"] == hashlib.sha256(LONG_SOURCE.encode()).hexdigest()

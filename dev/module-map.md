@@ -23,7 +23,7 @@
 - [src/hypernote/server/output_trust.py](../src/hypernote/server/output_trust.py)
   - marks a cell trusted when it runs on the server, until its file changes elsewhere
 - [src/hypernote/actor_ledger.py](../src/hypernote/actor_ledger.py)
-  - actor attribution
+  - actor attribution, and what each actor last read of each cell
 
 ## JupyterLab extension
 

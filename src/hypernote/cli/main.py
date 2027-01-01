@@ -217,8 +217,9 @@ def _serve_command(
 
 
 def _sdk_notebook(ctx: click.Context, path: str, *, create: bool = False) -> Notebook:
+    """Connect without recording reads: each command records the text it prints."""
     cfg = _ctx_config(ctx)
-    return connect(
+    notebook = connect(
         path,
         create=create,
         server=cfg.server,
@@ -227,6 +228,8 @@ def _sdk_notebook(ctx: click.Context, path: str, *, create: bool = False) -> Not
         actor_type=cfg.actor_type,
         timeout=cfg.timeout,
     )
+    notebook._records_reads = False
+    return notebook
 
 
 def _sdk_control(ctx: click.Context):
@@ -524,6 +527,7 @@ def _build_cat_payload(
             max_output_chars=max_output_chars,
         )
 
+    notebook._record_reads(status, [entry["id"] for entry in cells], full_source=full_source)
     failed_cells = sum(1 for entry in cells if entry.get("has_error_output"))
     cells_with_outputs = sum(1 for entry in cells if entry.get("output_count", 0) > 0)
     payload = {
@@ -1475,6 +1479,7 @@ def status_cmd(
         query=query,
         max_output_chars=max_output,
     )
+    notebook._record_reads(status, [entry["id"] for entry in payload["cells"]], full_source=full)
     if full_output:
         payload["details"] = _status_to_dict(status)
     payload = _append_hints(payload, _status_hints(notebook.path, snapshot=payload["snapshot"]))
@@ -1518,6 +1523,8 @@ def diff_cmd(
         "status": _status_to_dict(status),
     }
     mode = "pretty" if pretty else _final_output_mode(json_flag=json_flag, human_flag=human_flag)
+    if full or mode != "human":
+        notebook._record_reads(status, [cell.id for cell in status.cells], full_source=full)
     _render_result(payload, mode=mode, human_renderer=lambda: _human_diff(status, full=full))
 
 

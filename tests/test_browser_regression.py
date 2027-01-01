@@ -707,6 +707,49 @@ def test_trusting_a_notebook_in_one_tab_leaves_its_output_as_it_is(
     assert [output["data"]["text/html"] for output in saved] == [SAVED_HTML]
 
 
+def test_an_agent_cannot_overwrite_what_a_person_typed_in_a_tab(page, live_server: LiveServer):
+    notebook_path = unique_notebook_path("hypernote-browser-stale-write")
+    _write_notebook(live_server, notebook_path, code_cell("other", "'other'"))
+    _open_notebook(page, live_server, notebook_path)
+
+    def agent(*arguments: str):
+        server = ["--server", live_server.base_url, "--token", live_server.token]
+        return CliRunner().invoke(cli, [*server, *arguments])
+
+    inserted = agent("ix", notebook_path, "-s", "step = 1", "--brief")
+    (cell_id,) = json.loads(inserted.output)["cell_ids"]
+    _wait_for_cell(page, "step = 1")
+    cell = page.locator(".jp-CodeCell").nth(1)
+    cell.locator(".cm-content").click()
+    page.keyboard.press("Control+End")
+    page.keyboard.type("  # my note")
+    noted = "step = 1  # my note"
+    _wait_for_condition(lambda: _saved_source(live_server, notebook_path, 1) == noted, timeout=15)
+
+    refused = agent("edit", "replace", notebook_path, cell_id, "-s", "step = 2")
+
+    page.wait_for_timeout(1500)
+    assert noted in _cell_text(cell)
+    assert _saved_source(live_server, notebook_path, 1) == noted
+    assert refused.exit_code == 1
+    assert noted in refused.output
+
+    assert noted in agent("cat", notebook_path, "--cell", cell_id, "--full").output
+    merged = agent("edit", "replace", notebook_path, cell_id, "-s", "step = 2  # my note")
+    assert merged.exit_code == 0, merged.output
+    _wait_for_condition(lambda: "step = 2  # my note" in _cell_text(cell), timeout=10)
+    page.keyboard.press("Control+End")
+    page.keyboard.type(", kept")
+    _wait_for_condition(
+        lambda: _saved_source(live_server, notebook_path, 1) == "step = 2  # my note, kept",
+        timeout=15,
+    )
+
+
+def _saved_source(server: LiveServer, notebook_path: str, index: int) -> str:
+    return "".join(_saved_cell(server, notebook_path, index)["source"])
+
+
 def _wait_for_cell(page, cell_label: str):
     locator = page.locator(".jp-CodeCell").filter(has_text=cell_label).last
     locator.wait_for(timeout=30000)

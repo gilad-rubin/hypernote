@@ -24,6 +24,7 @@ from hypernote.errors import (
     InputNotExpectedError,
     NotebookNotFoundError,
     RuntimeUnavailableError,
+    StaleCellError,
 )
 from hypernote.observation import (
     MAX_SUMMARY_OUTPUT_CHARS,
@@ -556,7 +557,7 @@ class _ControlPlane(_SDKMixin):
             "GET",
             f"/hypernote/api/notebooks/{quoted}/document",
             hypernote=True,
-            params={"content": int(content)},
+            params={"content": int(content), "peek": 1},
         )
         _raise_notebook_response(response, notebook_id)
         return response.json()
@@ -619,6 +620,7 @@ class Notebook(_SDKMixin):
         self.path = path
         self._config = _config
         self._was_created = False
+        self._records_reads = True
         self.cells = CellCollection(self)
         self.runtime = Runtime(self)
 
@@ -651,7 +653,7 @@ class Notebook(_SDKMixin):
             "GET",
             f"/hypernote/api/notebooks/{self._quote_path()}/document",
             hypernote=True,
-            params={"content": int(content)},
+            params={"content": int(content), "peek": 1},
         )
         _raise_notebook_response(response, self.path)
         return response.json()
@@ -666,12 +668,13 @@ class Notebook(_SDKMixin):
         _raise_notebook_response(response, self.path)
         return response.json()
 
-    def _cell_model(self, cell_id: str) -> dict[str, Any]:
+    def _cell_model(self, cell_id: str, *, shows_source: bool = False) -> dict[str, Any]:
         quoted_cell_id = urllib.parse.quote(cell_id, safe="")
         response = self._request(
             "GET",
             f"/hypernote/api/notebooks/{self._quote_path()}/cells/{quoted_cell_id}",
             hypernote=True,
+            params={"peek": int(not (shows_source and self._records_reads))},
         )
         if response.status_code == 404:
             raise CellNotFoundError(cell_id)
@@ -689,7 +692,7 @@ class Notebook(_SDKMixin):
                 "GET",
                 f"/hypernote/api/notebooks/{self._quote_path()}/cells",
                 hypernote=True,
-                params={"view": "summary", "max_chars": max_output_chars},
+                params={"view": "summary", "max_chars": max_output_chars, "peek": 1},
             )
             _raise_notebook_response(response, self.path)
             cells = response.json()["cells"]
@@ -702,6 +705,38 @@ class Notebook(_SDKMixin):
             ]
         model = self._get_notebook_model(content=True)
         return list(model["content"].get("cells", []))
+
+    def _record_reads(
+        self, status: NotebookStatus, cell_ids: Iterable[str], *, full_source: bool
+    ) -> None:
+        """Tell the server which cells of a status its reader was shown, whole or clipped.
+
+        A server older than write guards has no such route and refuses no write."""
+        source_hashes = {
+            cell.id: cell.source_hash for cell in _decode_snapshot_token(status.current.token)
+        }
+        sources = {cell.id: cell.source for cell in status.cells}
+        reads = []
+        for cell_id in cell_ids:
+            source = sources[cell_id]
+            if source is None:
+                continue
+            fits_preview = full_source or len(source) <= SUMMARY_SOURCE_CHARS
+            reads.append(
+                {
+                    "id": cell_id,
+                    "source_hash": source_hashes[cell_id],
+                    "complete": fits_preview and _hash_text(source) == source_hashes[cell_id],
+                }
+            )
+        response = self._request(
+            "POST",
+            f"/hypernote/api/notebooks/{self._quote_path()}/reads",
+            hypernote=True,
+            json_body={"cells": reads},
+        )
+        if response.status_code != 404:
+            _raise_response(response)
 
     def _kernelspec_name(self) -> str:
         model = self._get_notebook_model(content=True)
@@ -784,7 +819,7 @@ class Notebook(_SDKMixin):
             )
             for cell in cells
         )
-        return NotebookStatus(
+        status = NotebookStatus(
             notebook_path=self.path,
             baseline=None,
             current=current,
@@ -792,6 +827,10 @@ class Notebook(_SDKMixin):
             cells=cell_statuses,
             summary=_build_summary(self.path, runtime_status, cells, diff=False),
         )
+        if self._records_reads:
+            shown = [cell.id for cell in status.cells]
+            self._record_reads(status, shown, full_source=full or full_source)
+        return status
 
     def diff(
         self,
@@ -857,7 +896,7 @@ class Notebook(_SDKMixin):
                 )
 
         runtime_status = self.runtime.status
-        return NotebookStatus(
+        status = NotebookStatus(
             notebook_path=self.path,
             baseline=snapshot,
             current=current,
@@ -871,6 +910,10 @@ class Notebook(_SDKMixin):
                 changed_count=len(changed),
             ),
         )
+        if self._records_reads:
+            shown = [cell.id for cell in status.cells]
+            self._record_reads(status, shown, full_source=full or full_source)
+        return status
 
     def to_dict(self) -> dict[str, Any]:
         return self.status(full=True).to_dict()
@@ -964,7 +1007,7 @@ class CellHandle:
 
     @property
     def source(self) -> str:
-        return _cell_source(self._cell)
+        return _cell_source(self._notebook._cell_model(self.id, shows_source=True))
 
     @property
     def outputs(self) -> tuple[dict[str, Any], ...]:
@@ -1480,6 +1523,13 @@ def _raise_response(response: httpx.Response) -> None:
         raise HypernoteError("Resource not found")
     if response.status_code == 400:
         raise HypernoteError(response.text or "Bad request")
+    if response.status_code == 409 and '"current_source"' in response.text:
+        refusal = response.json()
+        raise StaleCellError(
+            refusal["message"],
+            cell_id=refusal["cell_id"],
+            current_source=refusal["current_source"],
+        )
     raise HypernoteError(f"{response.status_code}: {response.text}")
 
 

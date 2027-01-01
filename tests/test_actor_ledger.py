@@ -162,3 +162,16 @@ async def test_evict_notebook_clears_jobs_and_attribution(ledger: MemoryLedger):
     assert await ledger.get_job(job.job_id) is None
     assert await ledger.list_jobs(notebook_id="nb-1") == []
     assert await ledger.get_cell_attribution("nb-1", "cell-1") is None
+
+
+async def test_a_clipped_read_never_counts_as_a_read(ledger: MemoryLedger):
+    await ledger.record_cell_read("nb-1", "agent-1", "cell-1", "v1", complete=False)
+    assert await ledger.get_cell_read("nb-1", "agent-1", "cell-1") is None
+
+    await ledger.record_cell_read("nb-1", "agent-1", "cell-1", "v1")
+    await ledger.record_cell_read("nb-1", "agent-1", "cell-1", "v2", complete=False)
+    assert await ledger.get_cell_read("nb-1", "agent-1", "cell-1") == "v1"
+
+    await ledger.record_cell_read("nb-1", "agent-1", "cell-1", "v2")
+    assert await ledger.get_cell_read("nb-1", "agent-1", "cell-1") == "v2"
+    assert await ledger.get_cell_read("nb-1", "agent-2", "cell-1") is None
