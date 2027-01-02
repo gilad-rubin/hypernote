@@ -19,7 +19,7 @@ from jupyter_client import AsyncKernelClient, find_connection_file
 import hypernote
 from hypernote import ChangeKind, HypernoteError
 from hypernote.cli.main import cli
-from hypernote.observation import hash_text
+from hypernote.observation import MAX_READS_PER_REQUEST, hash_text
 from tests.conftest import LiveServer, _running_server
 from tests.helpers import (
     auth_headers,
@@ -78,7 +78,9 @@ async def test_sdk_move_preserves_nested_cell_state(jupyter_api, live_server: Li
         token=live_server.token,
     )
 
-    await asyncio.to_thread(notebook.cells["cell-a"].move, after="cell-b")
+    cell = await asyncio.to_thread(lambda: notebook.cells["cell-a"])
+    await asyncio.to_thread(lambda: cell.source)
+    await asyncio.to_thread(cell.move, after="cell-b")
 
     response = await jupyter_api.get(f"/api/contents/{urllib.parse.quote(path)}")
     response.raise_for_status()
@@ -824,7 +826,7 @@ async def test_queued_cell_that_becomes_text_fails_instead_of_hanging(hypernote_
     slow = await _execute(hypernote_api, notebook, "slow")
     await _wait_for_cell_output(hypernote_api, notebook, "slow")
     queued = await _execute(hypernote_api, notebook, "changes")
-    (await hypernote_api.get(f"{notebook}/cells/changes")).raise_for_status()
+    (await hypernote_api.get(f"{notebook}/cells/changes?peek=0")).raise_for_status()
     (await hypernote_api.delete(f"{notebook}/cells/changes")).raise_for_status()
     response = await hypernote_api.post(
         f"{notebook}/cells", json={"id": "changes", "cell_type": "markdown", "source": "text"}
@@ -1104,9 +1106,11 @@ class CliAgent:
         assert result.exit_code == 0, result.output
         return json.loads(result.output)["cells"][0]["source"]
 
-    def write(self, operation: str, cell_id: str, source: str = "print('agent')") -> str | None:
+    def write(
+        self, operation: str, cell_id: str, source: str = "print('agent')", *more: str
+    ) -> str | None:
         options = {"replace": ["-s", source], "move": ["--after", "other"]}.get(operation, [])
-        result = self.run("edit", operation, self.path, cell_id, *options)
+        result = self.run("edit", operation, self.path, cell_id, *options, *more)
         return None if result.exit_code == 0 else result.output
 
 
@@ -1140,22 +1144,30 @@ class HttpAgent:
             headers=hypernote_headers(live_server.token, actor_id=actor),
             timeout=30,
         )
+        self.etags: dict[str, str] = {}
 
     def read(self, cell_id: str) -> str:
-        return self.client.get(f"/cells/{cell_id}").raise_for_status().json()["cell"]["source"]
+        response = self.client.get(f"/cells/{cell_id}").raise_for_status()
+        self.etags[cell_id] = response.headers["ETag"]
+        return response.json()["cell"]["source"]
 
     def write(self, operation: str, cell_id: str, source: str = "print('agent')") -> str | None:
         cell = f"/cells/{cell_id}"
+        headers = {"If-Match": self.etags[cell_id]} if cell_id in self.etags else {}
         if operation == "replace":
-            response = self.client.patch(cell, json={"source": source})
+            response = self.client.patch(cell, json={"source": source}, headers=headers)
         elif operation == "delete":
-            response = self.client.delete(cell)
+            response = self.client.delete(cell, headers=headers)
         else:
             body = {"after": "other"} if operation == "move" else {}
-            response = self.client.post(f"{cell}/{operation}", json=body)
+            response = self.client.post(f"{cell}/{operation}", json=body, headers=headers)
         if response.status_code == 409:
-            return response.json()["current_source"]
+            refusal = response.json()
+            assert refusal["current_source_hash"] == hash_text(refusal["current_source"])
+            return refusal["current_source"]
         response.raise_for_status()
+        if operation != "delete":
+            self.etags[cell_id] = response.headers["ETag"]
         return None
 
 
@@ -1337,7 +1349,14 @@ async def test_a_cell_may_be_named_like_a_notebook_route(
 
 @pytest.mark.parametrize(
     "malformed",
-    [{"id": ["step"]}, {"id": {}}, {"source_hash": ["hash"]}, {"complete": "no"}, None],
+    [
+        {"id": ["step"]},
+        {"id": {}},
+        {"source_hash": ["hash"]},
+        {"source_hash": "a" * 129},
+        {"complete": "no"},
+        None,
+    ],
 )
 async def test_malformed_reads_are_refused_and_record_nothing(
     jupyter_api, live_server: LiveServer, malformed
@@ -1400,6 +1419,241 @@ async def test_a_cell_an_agent_inserted_needs_no_read_before_it_is_fixed(
     assert await asyncio.to_thread(agent.write, "replace", cell_id, "print('fixed')") is None
     fixed = await asyncio.to_thread(agent.run, "exec", path, cell_id, "--brief")
     assert json.loads(fixed.output)["cells"][0]["output_preview"] == "fixed"
+
+
+@pytest.mark.parametrize("bare_get", ["/cells/step", "/cells", "/document"])
+async def test_a_bare_get_does_not_authorize_an_overwrite(
+    jupyter_api, live_server: LiveServer, bare_get
+):
+    """Clients up to 0.7.0 look a cell up with a bare GET right before they write to it."""
+    path, _ = await _notebook_with(jupyter_api, "bare-get", step="print('step')", other="2")
+    client = HttpAgent(live_server, path, actor="old-client").client
+    colleague = HttpAgent(live_server, path, actor="colleague")
+    client.get("/cells/step").raise_for_status()
+    colleague.read("step")
+    assert colleague.write("replace", "step", "changed = True") is None
+
+    client.get(bare_get).raise_for_status()
+    refused = client.patch("/cells/step", json={"source": "draft"})
+
+    assert refused.status_code == 409
+    assert refused.json()["current_source"] == "changed = True"
+    assert refused.json()["current_source_hash"] == hash_text("changed = True")
+    assert _live_texts(live_server, path)["step"] == "changed = True"
+    etag = client.get("/cells/step").headers["ETag"]
+    assert etag == f'"{refused.json()["current_source_hash"]}"'
+    written = client.patch("/cells/step", json={"source": "draft"}, headers={"If-Match": etag})
+    assert written.status_code == 200
+    assert written.headers["ETag"] == f'"{hash_text("draft")}"'
+
+
+async def test_a_cells_etag_never_hides_a_change_to_its_outputs(hypernote_api, jupyter_api):
+    _, notebook = await _notebook_with(jupyter_api, "etag-outputs", step="print('ran')")
+    before = await hypernote_api.get(f"{notebook}/cells/step")
+    job_id = await _execute(hypernote_api, notebook, "step")
+    assert await _final_status(hypernote_api, job_id, timeout=30) == "succeeded"
+
+    etag = {"If-None-Match": before.headers["ETag"]}
+    after = await hypernote_api.get(f"{notebook}/cells/step", headers=etag)
+
+    assert after.headers["ETag"] == before.headers["ETag"]
+    assert after.status_code == 200
+    assert after.json()["cell"]["outputs"]
+
+
+def _cli_source_hash(agent: CliAgent, cell_id: str) -> str:
+    shown = agent.run("cat", agent.path, "--cell", cell_id, "--full", "--brief")
+    return json.loads(shown.output)["cells"][0]["source_hash"]
+
+
+@pytest.mark.parametrize("operation", WRITES)
+@pytest.mark.parametrize("agent_type", [CliAgent, SdkAgent])
+async def test_parallel_agents_with_one_actor_id_cannot_overwrite_each_other(
+    jupyter_api, live_server: LiveServer, agent_type, operation
+):
+    path, _ = await _notebook_with(jupyter_api, "one-actor", step="print('step')", other="2")
+    first, second = agent_type(live_server, path), agent_type(live_server, path)
+
+    def race() -> str | None:
+        first.read("step")
+        second.read("step")
+        known = []
+        if agent_type is CliAgent:
+            known = ["--expected-source-hash", _cli_source_hash(first, "step")]
+        assert second.write("replace", "step", "theirs = True") is None
+        return first.write(operation, "step", "mine = True", *known)
+
+    refusal = await asyncio.to_thread(race)
+
+    assert refusal is not None
+    assert "theirs = True" in refusal
+    assert list(_live_texts(live_server, path).items()) == [
+        ("step", "theirs = True"),
+        ("other", "2"),
+    ]
+
+
+async def test_an_expected_source_hash_outlives_the_server(tmp_path):
+    path = "restart.ipynb"
+    content = notebook_model(code_cell("step", "1"), code_cell("edited", "2"))["content"]
+    (tmp_path / path).write_text(json.dumps(content))
+    with _running_server(tmp_path) as server:
+        agent = CliAgent(server, path)
+        hashes = {
+            cell_id: await asyncio.to_thread(_cli_source_hash, agent, cell_id)
+            for cell_id in ("step", "edited")
+        }
+
+    with _running_server(tmp_path) as server:
+        agent = CliAgent(server, path)
+        colleague = CliAgent(server, path, actor="colleague")
+        await asyncio.to_thread(colleague.read, "edited")
+        edit = ("replace", "edited", "changed = True")
+        assert await asyncio.to_thread(colleague.write, *edit) is None
+
+        for cell_id, refused in (("step", False), ("edited", True)):
+            expected = ["--expected-source-hash", hashes[cell_id]]
+            refusal = await asyncio.to_thread(agent.write, "replace", cell_id, "mine", *expected)
+            assert (refusal is not None) is refused
+        assert _live_texts(server, path) == {"step": "mine", "edited": "changed = True"}
+
+
+@pytest.mark.parametrize("operation", WRITES)
+async def test_a_write_by_an_agent_that_read_nothing_passes_only_on_an_empty_cell(
+    jupyter_api, live_server: LiveServer, operation
+):
+    path, _ = await _notebook_with(jupyter_api, "unread", step="1", empty="", other="2")
+    texts = {"step": "1", "empty": "", "other": "2"}
+    agent = HttpAgent(live_server, path, actor="newcomer")
+
+    assert agent.write(operation, "step") == "1"
+    assert list(_live_texts(live_server, path).items()) == list(texts.items())
+    assert agent.write(operation, "empty") is None
+
+
+async def test_reads_are_recorded_only_for_cells_that_exist(jupyter_api, live_server: LiveServer):
+    path, _ = await _notebook_with(jupyter_api, "unknown-reads", step="1")
+    read = {"id": "step", "source_hash": hash_text("1"), "complete": True}
+    cells = [read, {**read, "id": "missing"}]
+    agent = HttpAgent(live_server, path)
+
+    assert agent.client.post("/reads", json={"cells": cells}).json() == {"recorded": 1}
+    clipped = agent.client.post("/reads", json={"cells": [{**read, "complete": False}]})
+    assert clipped.json() == {"recorded": 0}
+    too_many = agent.client.post("/reads", json={"cells": [read] * (MAX_READS_PER_REQUEST + 1)})
+    assert too_many.status_code == 400
+    unknown = HttpAgent(live_server, f"no-such-{path}")
+    assert unknown.client.post("/reads", json={"cells": cells}).status_code == 404
+    assert not (live_server.root_dir / f"no-such-{path}").exists()
+
+
+@pytest.mark.parametrize("operation", WRITES)
+async def test_an_unclear_expected_text_is_refused(jupyter_api, live_server: LiveServer, operation):
+    path, _ = await _notebook_with(jupyter_api, "if-match", step="1", other="2")
+    agent = HttpAgent(live_server, path)
+    method, route, body = {
+        "replace": ("PATCH", "", {"source": "3"}),
+        "delete": ("DELETE", "", {}),
+        "move": ("POST", "/move", {"after": "other"}),
+        "clear-outputs": ("POST", "/clear-outputs", {}),
+    }[operation]
+    current = hash_text("1")
+    agent.client.get("/cells/step?peek=0").raise_for_status()
+
+    def write(headers: dict[str, str], body: object) -> int:
+        url = f"/cells/step{route}"
+        return agent.client.request(method, url, json=body, headers=headers).status_code
+
+    tags = ["*", '"*"', "", '""', f'W/"{current}"', f'"{current}", "{current}"', f'"{current}']
+    for tag in [*tags, f'" {current}"', "a" * 129]:
+        assert write({"If-Match": tag}, body) == 400, tag
+    for expected in ("", "*", None, 1, [current]):
+        assert write({}, {**body, "expected_source_hash": expected}) == 400, expected
+    different = {**body, "expected_source_hash": hash_text("2")}
+    assert write({"If-Match": f'"{current}"'}, different) == 400
+    assert write({}, [body]) == 400
+    assert write({}, different) == 409
+    assert _live_texts(live_server, path) == {"step": "1", "other": "2"}
+
+    agreeing = {**body, "expected_source_hash": current}
+    assert write({"If-Match": current}, agreeing) == 200
+
+
+NOT_JSON_OBJECTS = {
+    "malformed": b'{"expected_source_hash": "bad"',
+    "invalid utf-8": b"\xff",
+    "list": b"[]",
+    "null": b"null",
+}
+
+
+def _status_and_reason(response: httpx.Response) -> tuple[int, str]:
+    return response.status_code, response.reason_phrase
+
+
+@pytest.mark.parametrize("body", NOT_JSON_OBJECTS.values(), ids=NOT_JSON_OBJECTS.keys())
+@pytest.mark.parametrize("operation", WRITES)
+async def test_a_write_whose_body_is_no_json_object_changes_nothing(
+    jupyter_api, live_server: LiveServer, operation, body
+):
+    path = f"bad-body-{uuid.uuid4().hex}.ipynb"
+    output = {"output_type": "stream", "name": "stdout", "text": "ran"}
+    ran = {**code_cell("step", "print('ran')"), "execution_count": 1, "outputs": [output]}
+    await create_notebook(jupyter_api, path, ran, code_cell("other", "2"))
+    client = HttpAgent(live_server, path).client
+    method, route, unnamed_status = {
+        "replace": ("PATCH", "", 400),
+        "delete": ("DELETE", "", 200),
+        "move": ("POST", "/move", 200),
+        "clear-outputs": ("POST", "/clear-outputs", 200),
+    }[operation]
+    url = f"/cells/step{route}"
+    before = client.get("/cells?peek=0").raise_for_status().json()
+    assert before["cells"][0]["outputs"]
+
+    refused = client.request(method, url, content=body)
+
+    assert client.get("/cells").json() == before
+    assert _status_and_reason(refused) == (400, "the body must be a JSON object")
+    assert client.request(method, url, content=b"").status_code == unnamed_status
+    assert (client.get("/cells").json() == before) is (operation == "replace")
+
+
+@pytest.mark.parametrize("body", NOT_JSON_OBJECTS.values(), ids=NOT_JSON_OBJECTS.keys())
+async def test_a_body_that_is_no_json_object_creates_nothing(
+    jupyter_api, live_server: LiveServer, body
+):
+    path, _ = await _notebook_with(jupyter_api, "bad-create", step="1")
+    agent = HttpAgent(live_server, path)
+    absent = HttpAgent(live_server, f"absent-{path}")
+
+    inserted = agent.client.post("/cells", content=body)
+    created = absent.client.put("/document", content=body)
+
+    assert _live_texts(live_server, path) == {"step": "1"}
+    assert not (live_server.root_dir / f"absent-{path}").exists()
+    for refused in (inserted, created):
+        assert _status_and_reason(refused) == (400, "the body must be a JSON object")
+    assert agent.client.post("/cells", content=b" \n").status_code == 201
+
+
+@pytest.mark.parametrize("command", ["cat", "status"])
+async def test_a_short_cell_shown_on_one_line_has_not_been_read(
+    jupyter_api, live_server: LiveServer, command
+):
+    source = "if True:\n    value = 1\nprint(value)"
+    path, _ = await _notebook_with(jupyter_api, "one-line", step=source, other="2")
+    agent = CliAgent(live_server, path, actor="newcomer")
+    shown = await asyncio.to_thread(agent.run, command, path)
+    assert "if True: value = 1 print(value)" in shown.output
+
+    refusal = await asyncio.to_thread(agent.write, "replace", "step")
+
+    assert refusal is not None
+    assert source in refusal
+    assert _live_texts(live_server, path)["step"] == source
+    assert (await asyncio.to_thread(agent.run, command, path, "--full")).exit_code == 0
+    assert await asyncio.to_thread(agent.write, "replace", "step") is None
 
 
 TEMPORARY_STORE = ["--YDocExtension.ystore_class=jupyter_server_ydoc.stores.TempFileYStore"]

@@ -68,30 +68,42 @@ class NotCodeCellError(ValueError):
 
 @dataclass(frozen=True)
 class WriteGuard:
-    """Refuses a write to a cell whose current text its writer has not read."""
+    """Refuses a write to a cell whose current text its writer does not know.
+
+    The text a write names wins over the last read of its actor id, which others may share."""
 
     notebook_id: str
     actor_id: str
     cell_id: str
     last_read_hash: str | None
+    expected_source_hash: str | None = None
 
-    def require_current(self, source: str, *, removes_text: bool) -> None:
-        """Raise unless the writer last read this text, or never read it and removes none."""
-        if self.last_read_hash == hash_text(source):
+    @property
+    def known_source_hash(self) -> str:
+        """The text the writer knows: a cell it never read may only be written while empty."""
+        if self.expected_source_hash is not None:
+            return self.expected_source_hash
+        return hash_text("") if self.last_read_hash is None else self.last_read_hash
+
+    def require_current(self, source: str) -> None:
+        """Raise unless the cell still has the text its writer knows."""
+        if self.known_source_hash == hash_text(source):
             return
-        if self.last_read_hash is None and not (removes_text and source):
-            return
-        reason = (
-            f"'{self.actor_id}' has not read all of cell '{self.cell_id}' since this server started"
-            if self.last_read_hash is None
-            else f"Cell '{self.cell_id}' changed after '{self.actor_id}' last read all of it"
-        )
+        if self.expected_source_hash is not None:
+            reason = f"Cell '{self.cell_id}' no longer has the text '{self.actor_id}' expects"
+        elif self.last_read_hash is None:
+            reason = (
+                f"'{self.actor_id}' has not read all of cell '{self.cell_id}' "
+                "since this server started"
+            )
+        else:
+            reason = f"Cell '{self.cell_id}' changed after '{self.actor_id}' last read all of it"
         path, cell_id = shlex.quote(self.notebook_id), shlex.quote(self.cell_id)
         raise StaleCellError(
             f"{reason}, so nothing was written. Read it with "
             f"`hypernote cat {path} --cell {cell_id} --full` or "
             f"`nb.cells[{self.cell_id!r}].source`, make your change to that text, and retry.\n"
-            f"Current text of cell '{self.cell_id}':\n{source}",
+            f"Current text of cell '{self.cell_id}' (source hash {hash_text(source)}):\n{source}",
             cell_id=self.cell_id,
             current_source=source,
         )
@@ -230,6 +242,12 @@ class SharedNotebookAccessor:
                 return cell
         raise ValueError(f"Cell {cell_id} not found in notebook {notebook_id}")
 
+    async def cell_ids(self, notebook_id: str) -> set[str]:
+        """The ids of the cells in a notebook that exists; a missing one raises."""
+        await ensure_async(self._contents_manager.get(notebook_id, content=False))
+        room = await self.get_document_room(notebook_id)
+        return {ycell["id"] for ycell in room._document.ycells}
+
     async def get_kernelspec_name(self, notebook_id: str) -> str:
         model = await self.get_notebook_model(notebook_id, content=True)
         metadata = model.get("content", {}).get("metadata", {})
@@ -271,7 +289,7 @@ class SharedNotebookAccessor:
         """Rewrite the cell's own text, so what a person is typing in it right now stays."""
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = await self._writable_cell_index(room, cell_id, guard, removes_text=True)
+        index = await self._writable_cell_index(room, cell_id, guard)
         ycell = notebook.ycells[index]
         with ycell.doc.transaction():
             text = ycell["source"]
@@ -293,7 +311,7 @@ class SharedNotebookAccessor:
     ) -> None:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = await self._writable_cell_index(room, cell_id, guard, removes_text=True)
+        index = await self._writable_cell_index(room, cell_id, guard)
         notebook.ycells.pop(index)
         _assign_position_keys_ycells(notebook.ycells)
         await self._save_room(room)
@@ -310,7 +328,7 @@ class SharedNotebookAccessor:
         _validate_position(before=before, after=after)
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = await self._writable_cell_index(room, cell_id, guard, removes_text=False)
+        index = await self._writable_cell_index(room, cell_id, guard)
         target = _resolve_insert_index(notebook.ycells, before=before, after=after)
         if target > index:
             target -= 1
@@ -334,7 +352,7 @@ class SharedNotebookAccessor:
     ) -> dict[str, Any]:
         room = await self.get_document_room(notebook_id)
         notebook = room._document
-        index = await self._writable_cell_index(room, cell_id, guard, removes_text=False)
+        index = await self._writable_cell_index(room, cell_id, guard)
         ycell = notebook.ycells[index]
         _require_code(ycell)
         with ycell.doc.transaction():
@@ -414,8 +432,6 @@ class SharedNotebookAccessor:
         room: DocumentRoom,
         cell_id: str,
         guard: WriteGuard | None,
-        *,
-        removes_text: bool,
     ) -> int:
         """Find the cell to change, once its guard has seen the text it holds now.
 
@@ -423,9 +439,11 @@ class SharedNotebookAccessor:
         ycells = room._document.ycells
         if guard is None:
             return _find_ycell_index(ycells, cell_id)
-        await room._file.maybe_notify()
+        file_loader = getattr(room, "_file", None)
+        if file_loader is not None:
+            await file_loader.maybe_notify()
         index = _find_ycell_index(ycells, cell_id)
-        guard.require_current(str(ycells[index]["source"]), removes_text=removes_text)
+        guard.require_current(str(ycells[index]["source"]))
         return index
 
     async def _save_room(self, room: DocumentRoom) -> None:

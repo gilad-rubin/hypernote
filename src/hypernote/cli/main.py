@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import click
 import httpx
@@ -452,6 +452,12 @@ def _validate_brief_run_flags(
         )
 
 
+def _displayed_sources(cells: Iterable[Mapping[str, object]]) -> dict[str, str | None]:
+    """The text a command prints of each cell: its source if there, else the preview."""
+    sources = {str(cell["id"]): cell.get("source", cell.get("source_preview")) for cell in cells}
+    return {cell_id: text if isinstance(text, str) else None for cell_id, text in sources.items()}
+
+
 def _build_cat_payload(
     notebook: Notebook,
     *,
@@ -527,7 +533,7 @@ def _build_cat_payload(
             max_output_chars=max_output_chars,
         )
 
-    notebook._record_reads(status, [entry["id"] for entry in cells], full_source=full_source)
+    notebook._record_reads(status, _displayed_sources(cells))
     failed_cells = sum(1 for entry in cells if entry.get("has_error_output"))
     cells_with_outputs = sum(1 for entry in cells if entry.get("output_count", 0) > 0)
     payload = {
@@ -733,7 +739,9 @@ def _human_cat(data: dict[str, Any]) -> str:
         lines.append(
             f"  exec={cell.get('execution_count')} outputs={cell.get('output_count', len(outputs))}"
         )
-        if "source_preview" in cell:
+        if "source" in cell:
+            lines.append(f"  {cell['source']}")
+        elif "source_preview" in cell:
             lines.append(f"  {cell['source_preview']}")
             if cell.get("source_truncated"):
                 lines.append(
@@ -741,8 +749,6 @@ def _human_cat(data: dict[str, Any]) -> str:
                     f"truncated, {cell.get('source_total_chars')} chars total; "
                     "use --full to see complete source"
                 )
-        elif "source" in cell:
-            lines.append(f"  {cell['source']}")
         if cell.get("output_preview"):
             lines.append(f"  out: {cell['output_preview']}")
             if cell.get("output_truncated"):
@@ -852,7 +858,9 @@ def _human_status_payload(payload: dict[str, Any]) -> str:
             f"exec={cell.get('execution_count')} "
             f"outputs={cell.get('output_count', 0)}"
         )
-        if "source_preview" in cell:
+        if "source" in cell:
+            lines.append(f"  {cell['source']}")
+        elif "source_preview" in cell:
             lines.append(f"  {cell['source_preview']}")
             if cell.get("source_truncated"):
                 lines.append(
@@ -860,8 +868,6 @@ def _human_status_payload(payload: dict[str, Any]) -> str:
                     f"truncated, {cell.get('source_total_chars')} chars total; "
                     "use --full to see complete source"
                 )
-        elif "source" in cell:
-            lines.append(f"  {cell['source']}")
         if cell.get("output_preview"):
             lines.append(f"  out: {cell['output_preview']}")
             if cell.get("output_truncated"):
@@ -1479,11 +1485,14 @@ def status_cmd(
         query=query,
         max_output_chars=max_output,
     )
-    notebook._record_reads(status, [entry["id"] for entry in payload["cells"]], full_source=full)
     if full_output:
         payload["details"] = _status_to_dict(status)
-    payload = _append_hints(payload, _status_hints(notebook.path, snapshot=payload["snapshot"]))
     mode = "pretty" if pretty else _final_output_mode(json_flag=json_flag, human_flag=human_flag)
+    displayed_sources = _displayed_sources(payload["cells"])
+    if mode != "human" and "details" in payload:
+        displayed_sources |= _displayed_sources(payload["details"]["cells"])
+    notebook._record_reads(status, displayed_sources)
+    payload = _append_hints(payload, _status_hints(notebook.path, snapshot=payload["snapshot"]))
     _render_result(
         payload,
         mode=mode,
@@ -1524,7 +1533,7 @@ def diff_cmd(
     }
     mode = "pretty" if pretty else _final_output_mode(json_flag=json_flag, human_flag=human_flag)
     if full or mode != "human":
-        notebook._record_reads(status, [cell.id for cell in status.cells], full_source=full)
+        notebook._record_reads(status, {cell.id: cell.source for cell in status.cells})
     _render_result(payload, mode=mode, human_renderer=lambda: _human_diff(status, full=full))
 
 
@@ -2190,6 +2199,10 @@ def edit_insert_markdown_cmd(
 @click.argument("cell_id")
 @click.option("-s", "--source", help="Cell source (or pipe via stdin)")
 @click.option("--source-file", help="Read source from a file")
+@click.option(
+    "--expected-source-hash",
+    help="Only write if the cell still has this source_hash, as cat and status print it",
+)
 @click.option("--json", "json_flag", is_flag=True)
 @click.option("--pretty", is_flag=True)
 @click.option("--human", "human_flag", is_flag=True)
@@ -2202,13 +2215,16 @@ def edit_replace_cmd(
     cell_id: str,
     source: str | None,
     source_file: str | None,
+    expected_source_hash: str | None,
     json_flag: bool,
     pretty: bool,
     human_flag: bool,
     brief: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    cell = notebook.cells[cell_id].replace(_read_text(source, source_file))
+    cell = notebook.cells[cell_id].replace(
+        _read_text(source, source_file), expected_source_hash=expected_source_hash
+    )
     _edit_output(
         payload={
             "command": "edit.replace",
@@ -2228,6 +2244,10 @@ def edit_replace_cmd(
 @click.argument("cell_id")
 @click.option("--before", help="Move before an existing cell id")
 @click.option("--after", help="Move after an existing cell id")
+@click.option(
+    "--expected-source-hash",
+    help="Only write if the cell still has this source_hash, as cat and status print it",
+)
 @click.option("--json", "json_flag", is_flag=True)
 @click.option("--pretty", is_flag=True)
 @click.option("--human", "human_flag", is_flag=True)
@@ -2239,12 +2259,15 @@ def edit_move_cmd(
     cell_id: str,
     before: str | None,
     after: str | None,
+    expected_source_hash: str | None,
     json_flag: bool,
     pretty: bool,
     human_flag: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    notebook.cells[cell_id].move(before=before, after=after)
+    notebook.cells[cell_id].move(
+        before=before, after=after, expected_source_hash=expected_source_hash
+    )
     _edit_output(
         payload={"command": "edit.move", "path": path, "cell_id": cell_id, "moved": True},
         json_flag=json_flag,
@@ -2257,6 +2280,10 @@ def edit_move_cmd(
 @edit_group.command("delete")
 @click.argument("path")
 @click.argument("cell_id")
+@click.option(
+    "--expected-source-hash",
+    help="Only write if the cell still has this source_hash, as cat and status print it",
+)
 @click.option("--json", "json_flag", is_flag=True)
 @click.option("--pretty", is_flag=True)
 @click.option("--human", "human_flag", is_flag=True)
@@ -2266,12 +2293,13 @@ def edit_delete_cmd(
     ctx: click.Context,
     path: str,
     cell_id: str,
+    expected_source_hash: str | None,
     json_flag: bool,
     pretty: bool,
     human_flag: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    notebook.cells[cell_id].delete()
+    notebook.cells[cell_id].delete(expected_source_hash=expected_source_hash)
     _edit_output(
         payload={"command": "edit.delete", "path": path, "cell_id": cell_id, "deleted": True},
         json_flag=json_flag,
@@ -2284,6 +2312,10 @@ def edit_delete_cmd(
 @edit_group.command("clear-outputs")
 @click.argument("path")
 @click.argument("cell_id")
+@click.option(
+    "--expected-source-hash",
+    help="Only write if the cell still has this source_hash, as cat and status print it",
+)
 @click.option("--json", "json_flag", is_flag=True)
 @click.option("--pretty", is_flag=True)
 @click.option("--human", "human_flag", is_flag=True)
@@ -2293,12 +2325,13 @@ def edit_clear_outputs_cmd(
     ctx: click.Context,
     path: str,
     cell_id: str,
+    expected_source_hash: str | None,
     json_flag: bool,
     pretty: bool,
     human_flag: bool,
 ) -> None:
     notebook = _sdk_notebook(ctx, path)
-    cell = notebook.cells[cell_id].clear_outputs()
+    cell = notebook.cells[cell_id].clear_outputs(expected_source_hash=expected_source_hash)
     _edit_output(
         payload={"command": "edit.clear-outputs", "path": path, "cell": _cell_payload(cell)},
         json_flag=json_flag,
@@ -2385,6 +2418,7 @@ def job_await_cmd(
     progress: str | None,
 ) -> None:
     job = _sdk_control(ctx).get_job(job_id)
+    job.notebook._records_reads = False
     _run_command_output(
         notebook=job.notebook,
         job=job,

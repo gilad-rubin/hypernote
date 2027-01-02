@@ -151,7 +151,7 @@ JupyterLab, another agent, or an edit to the file. Nothing is written, the comma
 
 ```text
 Error: Cell 'step-1' changed after 'cli-agent' last read all of it, so nothing was written. Read it with `hypernote cat nb.ipynb --cell step-1 --full` or `nb.cells['step-1'].source`, make your change to that text, and retry.
-Current text of cell 'step-1':
+Current text of cell 'step-1' (source hash 0c7d1f...):
 x = 1  # a person's note
 ```
 
@@ -160,17 +160,23 @@ inserts and edits count as reads, so editing the same cell again needs none.
 
 What counts as a read is the text a command prints:
 
-- `cat` and `status` count for the cells they show whole. Without `--full` they clip a
-  source longer than 120 characters, and a clipped read never counts: read a long cell
-  with `--full` before you replace or delete it
+- `cat` and `status` count for the cells they show exactly. Without `--full` they print
+  a source on one line and clip it at 120 characters, which does not count for a cell
+  with several lines or a longer one: read it with `--full` before you edit it
 - `cat --output`, `cat --mime`, `status --brief` and `exec` do not show source and
   do not count
-- `edit replace` and `edit delete` are also refused on a cell with text that you have not
-  read in full since the server started
+- all four are also refused on a cell with text that you have not read in full since the
+  server started
 
 Reads are kept per `--actor-id`, `cli-agent` unless you set it. Agents that work in one
 notebook at the same time should each pass their own, since the server takes one id for
-one reader.
+one reader. Agents that may share an id pass `--expected-source-hash` to each edit: the
+`source_hash` that `cat --cell CELL_ID --full` printed with the text they started from.
+The edit is then refused if the cell holds any other text, whoever read it last:
+
+```bash
+uv run hypernote edit replace nb.ipynb step-1 -s 'x = 2' --expected-source-hash HASH
+```
 
 ## Command intent
 

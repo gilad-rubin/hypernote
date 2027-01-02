@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
@@ -138,21 +138,21 @@ class Ledger(Protocol):
         cell_id: str,
     ) -> str | None: ...
 
+    async def forget_cell(self, notebook_id: str, cell_id: str) -> None: ...
+
     async def evict_notebook(self, notebook_id: str) -> None: ...
 
 
 @dataclass(frozen=True)
 class MemoryLedgerPolicy:
     max_completed_jobs_per_notebook: int = 20
+    max_cell_reads: int = 10_000
 
 
 class MemoryLedger:
-    """In-memory notebook-scoped ledger.
+    """In-memory ledger of recent jobs, attribution and cell reads.
 
-    Jobs remain queryable while a notebook runtime is alive and retain a small
-    bounded recent history. Notebook eviction clears both jobs and attribution,
-    and keeps cell reads.
-    """
+    Evicting a notebook clears all but its reads, which drop the least recently used."""
 
     def __init__(self, policy: MemoryLedgerPolicy | None = None):
         self._policy = policy or MemoryLedgerPolicy()
@@ -160,7 +160,7 @@ class MemoryLedger:
         self._jobs_by_id: dict[str, Job] = {}
         self._job_ids_by_notebook: dict[str, list[str]] = defaultdict(list)
         self._cell_attribution: dict[tuple[str, str], CellAttribution] = {}
-        self._cell_reads: dict[tuple[str, str, str], str] = {}
+        self._cell_reads: OrderedDict[tuple[str, str, str], str] = OrderedDict()
 
     async def initialize(self) -> None:
         return None
@@ -327,6 +327,9 @@ class MemoryLedger:
         async with self._lock:
             if complete:
                 self._cell_reads[key] = source_hash
+                self._cell_reads.move_to_end(key)
+                while len(self._cell_reads) > self._policy.max_cell_reads:
+                    self._cell_reads.popitem(last=False)
 
     async def get_cell_read(
         self,
@@ -334,8 +337,21 @@ class MemoryLedger:
         actor_id: str,
         cell_id: str,
     ) -> str | None:
+        key = (notebook_id, actor_id, cell_id)
         async with self._lock:
-            return self._cell_reads.get((notebook_id, actor_id, cell_id))
+            if key in self._cell_reads:
+                self._cell_reads.move_to_end(key)
+            return self._cell_reads.get(key)
+
+    async def forget_cell(self, notebook_id: str, cell_id: str) -> None:
+        """Drop what every actor read of a deleted cell, and who edited and ran it."""
+        async with self._lock:
+            self._cell_attribution.pop((notebook_id, cell_id), None)
+            stale_keys = [
+                key for key in self._cell_reads if key[0] == notebook_id and key[2] == cell_id
+            ]
+            for key in stale_keys:
+                del self._cell_reads[key]
 
     async def evict_notebook(self, notebook_id: str) -> None:
         async with self._lock:

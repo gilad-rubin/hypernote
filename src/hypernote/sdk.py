@@ -13,7 +13,7 @@ import urllib.parse
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Mapping
 
 import httpx
 
@@ -27,6 +27,7 @@ from hypernote.errors import (
     StaleCellError,
 )
 from hypernote.observation import (
+    MAX_READS_PER_REQUEST,
     MAX_SUMMARY_OUTPUT_CHARS,
 )
 from hypernote.observation import (
@@ -110,6 +111,7 @@ class CellStatus:
     source: str | None
     outputs: tuple[dict[str, Any], ...] | None
     execution_count: int | None
+    source_hash: str | None = None
 
     @classmethod
     def from_handle(
@@ -120,14 +122,16 @@ class CellStatus:
         include_execution_count: bool = True,
     ) -> CellStatus:
         """Build observation state from a live cell handle."""
+        source = cell.source
         return cls(
             id=cell.id,
             type=cell.type,
             changed=False,
             change_kinds=(),
-            source=cell.source,
+            source=source,
             outputs=tuple(cell.outputs) if include_outputs else (),
             execution_count=cell.execution_count if include_execution_count else None,
+            source_hash=_hash_text(source),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -188,6 +192,8 @@ class CellStatus:
             entry["source_hint"] = "truncated, use --full to see complete source"
         if full_source:
             entry["source"] = self.source
+        if self.source_hash is not None and (full_source or source_preview["text"] == self.source):
+            entry["source_hash"] = self.source_hash
         preview = self.output_preview(
             max_chars=max_output_chars,
             full_output=full_output,
@@ -493,10 +499,12 @@ class _SDKMixin:
         hypernote: bool = False,
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
+        headers = self._hypernote_headers() if hypernote else self._jupyter_headers()
         with httpx.Client(
             base_url=self._config.server,
-            headers=self._hypernote_headers() if hypernote else self._jupyter_headers(),
+            headers={**headers, **(extra_headers or {})},
             timeout=self._config.timeout,
             transport=self._config.transport,
         ) as client:
@@ -621,6 +629,7 @@ class Notebook(_SDKMixin):
         self._config = _config
         self._was_created = False
         self._records_reads = True
+        self._read_source_hashes: dict[str, str] = {}
         self.cells = CellCollection(self)
         self.runtime = Runtime(self)
 
@@ -670,16 +679,20 @@ class Notebook(_SDKMixin):
 
     def _cell_model(self, cell_id: str, *, shows_source: bool = False) -> dict[str, Any]:
         quoted_cell_id = urllib.parse.quote(cell_id, safe="")
+        is_read = shows_source and self._records_reads
         response = self._request(
             "GET",
             f"/hypernote/api/notebooks/{self._quote_path()}/cells/{quoted_cell_id}",
             hypernote=True,
-            params={"peek": int(not (shows_source and self._records_reads))},
+            params={"peek": int(not is_read)},
         )
         if response.status_code == 404:
             raise CellNotFoundError(cell_id)
         _raise_response(response)
-        return response.json()["cell"]
+        cell = response.json()["cell"]
+        if is_read:
+            self._read_source_hashes[cell_id] = _hash_text(_cell_source(cell))
+        return cell
 
     def _cell_order(
         self,
@@ -707,35 +720,32 @@ class Notebook(_SDKMixin):
         return list(model["content"].get("cells", []))
 
     def _record_reads(
-        self, status: NotebookStatus, cell_ids: Iterable[str], *, full_source: bool
+        self, status: NotebookStatus, displayed_sources: Mapping[str, str | None]
     ) -> None:
-        """Tell the server which cells of a status its reader was shown, whole or clipped.
+        """Tell the server what its reader was shown of each cell, which counts if exact.
 
         A server older than write guards has no such route and refuses no write."""
         source_hashes = {
             cell.id: cell.source_hash for cell in _decode_snapshot_token(status.current.token)
         }
-        sources = {cell.id: cell.source for cell in status.cells}
         reads = []
-        for cell_id in cell_ids:
-            source = sources[cell_id]
+        for cell_id, source in displayed_sources.items():
             if source is None:
                 continue
-            fits_preview = full_source or len(source) <= SUMMARY_SOURCE_CHARS
-            reads.append(
-                {
-                    "id": cell_id,
-                    "source_hash": source_hashes[cell_id],
-                    "complete": fits_preview and _hash_text(source) == source_hashes[cell_id],
-                }
+            source_hash = source_hashes[cell_id]
+            complete = _hash_text(source) == source_hash
+            reads.append({"id": cell_id, "source_hash": source_hash, "complete": complete})
+            if complete and self._records_reads:
+                self._read_source_hashes[cell_id] = source_hash
+        for start in range(0, len(reads), MAX_READS_PER_REQUEST):
+            response = self._request(
+                "POST",
+                f"/hypernote/api/notebooks/{self._quote_path()}/reads",
+                hypernote=True,
+                json_body={"cells": reads[start : start + MAX_READS_PER_REQUEST]},
             )
-        response = self._request(
-            "POST",
-            f"/hypernote/api/notebooks/{self._quote_path()}/reads",
-            hypernote=True,
-            json_body={"cells": reads},
-        )
-        if response.status_code != 404:
+            if response.status_code == 404:
+                return
             _raise_response(response)
 
     def _kernelspec_name(self) -> str:
@@ -828,8 +838,7 @@ class Notebook(_SDKMixin):
             summary=_build_summary(self.path, runtime_status, cells, diff=False),
         )
         if self._records_reads:
-            shown = [cell.id for cell in status.cells]
-            self._record_reads(status, shown, full_source=full or full_source)
+            self._record_reads(status, {cell.id: cell.source for cell in status.cells})
         return status
 
     def diff(
@@ -911,8 +920,7 @@ class Notebook(_SDKMixin):
             ),
         )
         if self._records_reads:
-            shown = [cell.id for cell in status.cells]
-            self._record_reads(status, shown, full_source=full or full_source)
+            self._record_reads(status, {cell.id: cell.source for cell in status.cells})
         return status
 
     def to_dict(self) -> dict[str, Any]:
@@ -987,6 +995,7 @@ class CellCollection:
             },
         )
         _raise_response(response)
+        self._notebook._read_source_hashes[cell_id] = _hash_text(source)
         return CellHandle(self._notebook, cell_id)
 
 
@@ -1017,27 +1026,46 @@ class CellHandle:
     def execution_count(self) -> int | None:
         return self._cell.get("execution_count")
 
-    def replace(self, source: str) -> CellHandle:
+    def _if_match(self, expected_source_hash: str | None) -> dict[str, str]:
+        """Name the text a write is based on: the one given, or what this notebook handle read."""
+        if expected_source_hash is None:
+            expected_source_hash = self._notebook._read_source_hashes.get(self.id)
+        return {} if expected_source_hash is None else {"If-Match": f'"{expected_source_hash}"'}
+
+    def replace(self, source: str, *, expected_source_hash: str | None = None) -> CellHandle:
+        """Change the cell's text, unless it changed since this notebook handle last read it.
+
+        `expected_source_hash` names the text this write is based on instead."""
         quoted_cell_id = urllib.parse.quote(self.id, safe="")
         response = self._notebook._request(
             "PATCH",
             f"/hypernote/api/notebooks/{self._notebook._quote_path()}/cells/{quoted_cell_id}",
             hypernote=True,
             json_body={"source": source},
+            extra_headers=self._if_match(expected_source_hash),
         )
         _raise_response(response)
+        self._notebook._read_source_hashes[self.id] = _hash_text(source)
         return self
 
-    def delete(self) -> None:
+    def delete(self, *, expected_source_hash: str | None = None) -> None:
         quoted_cell_id = urllib.parse.quote(self.id, safe="")
         response = self._notebook._request(
             "DELETE",
             f"/hypernote/api/notebooks/{self._notebook._quote_path()}/cells/{quoted_cell_id}",
             hypernote=True,
+            extra_headers=self._if_match(expected_source_hash),
         )
         _raise_response(response)
+        self._notebook._read_source_hashes.pop(self.id, None)
 
-    def move(self, *, before: str | None = None, after: str | None = None) -> None:
+    def move(
+        self,
+        *,
+        before: str | None = None,
+        after: str | None = None,
+        expected_source_hash: str | None = None,
+    ) -> None:
         _validate_position(before=before, after=after)
         quoted_cell_id = urllib.parse.quote(self.id, safe="")
         response = self._notebook._request(
@@ -1045,10 +1073,11 @@ class CellHandle:
             f"/hypernote/api/notebooks/{self._notebook._quote_path()}/cells/{quoted_cell_id}/move",
             hypernote=True,
             json_body={"before": before, "after": after},
+            extra_headers=self._if_match(expected_source_hash),
         )
         _raise_response(response)
 
-    def clear_outputs(self) -> CellHandle:
+    def clear_outputs(self, *, expected_source_hash: str | None = None) -> CellHandle:
         quoted_cell_id = urllib.parse.quote(self.id, safe="")
         response = self._notebook._request(
             "POST",
@@ -1058,6 +1087,7 @@ class CellHandle:
             ),
             hypernote=True,
             json_body={},
+            extra_headers=self._if_match(expected_source_hash),
         )
         _raise_response(response)
         return self
@@ -1308,12 +1338,13 @@ def _build_cell_status(
 ) -> CellStatus:
     source = _cell_source(cell)
     outputs = cell.get("outputs", [])
+    shown_source = source if full or full_source else _truncate(source, SUMMARY_SOURCE_CHARS)
     return CellStatus(
         id=cell["id"],
         type=CellType(cell.get("cell_type", CellType.CODE.value)),
         changed=changed,
         change_kinds=change_kinds,
-        source=source if full or full_source else _truncate(source, SUMMARY_SOURCE_CHARS),
+        source=shown_source,
         outputs=(
             tuple(outputs)
             if full or all(_is_summarized_output(output) for output in outputs)
@@ -1323,6 +1354,7 @@ def _build_cell_status(
             )
         ),
         execution_count=cell.get("execution_count"),
+        source_hash=_hash_text(source) if shown_source == source else None,
     )
 
 
@@ -1523,14 +1555,25 @@ def _raise_response(response: httpx.Response) -> None:
         raise HypernoteError("Resource not found")
     if response.status_code == 400:
         raise HypernoteError(response.text or "Bad request")
-    if response.status_code == 409 and '"current_source"' in response.text:
+    stale_cell = _stale_cell_error(response)
+    if stale_cell is not None:
+        raise stale_cell
+    raise HypernoteError(f"{response.status_code}: {response.text}")
+
+
+def _stale_cell_error(response: httpx.Response) -> StaleCellError | None:
+    """Parse a refused cell write; any other response, such as a proxy's 409, is none."""
+    if response.status_code != 409:
+        return None
+    try:
         refusal = response.json()
-        raise StaleCellError(
+        return StaleCellError(
             refusal["message"],
             cell_id=refusal["cell_id"],
             current_source=refusal["current_source"],
         )
-    raise HypernoteError(f"{response.status_code}: {response.text}")
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _job_timeout_message(job: Job) -> str:

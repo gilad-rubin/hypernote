@@ -21,9 +21,15 @@ from hypernote import (
     InputNotExpectedError,
     JobStatus,
     RuntimeStatus,
+    StaleCellError,
 )
 from hypernote.cli import main as cli_main
-from hypernote.observation import MAX_SUMMARY_OUTPUT_CHARS, summarize_output
+from hypernote.observation import (
+    MAX_READS_PER_REQUEST,
+    MAX_SUMMARY_OUTPUT_CHARS,
+    hash_text,
+    summarize_output,
+)
 
 
 def _make_transport():
@@ -31,6 +37,7 @@ def _make_transport():
         "notebooks": {},
         "jobs": {},
         "reads": [],
+        "if_match": [],
         "job_counter": 0,
         "runtime": {
             "state": "stopped",
@@ -48,6 +55,8 @@ def _make_transport():
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+        if method != "GET" and "/cells/" in path:
+            state["if_match"].append(request.headers.get("If-Match"))
 
         if path.startswith("/hypernote/api/notebooks/") and path.endswith("/document"):
             notebook_path = urllib.parse.unquote(
@@ -1041,3 +1050,120 @@ def test_status_reports_which_cells_it_returned_whole(options, read_whole):
     (reads,) = state["reads"]
     assert {read["id"]: read["complete"] for read in reads} == read_whole
     assert reads[1]["source_hash"] == hashlib.sha256(LONG_SOURCE.encode()).hexdigest()
+
+
+MULTILINE_SOURCE = "if x:\n    y = 1"
+
+
+def _connect_with_cells(transport: httpx.MockTransport, **sources: str) -> hypernote.Notebook:
+    nb = hypernote.connect("tmp/sdk.ipynb", create=True, server="http://test", transport=transport)
+    for cell_id, source in sources.items():
+        nb.cells.insert_code(source, id=cell_id)
+    return hypernote.connect("tmp/sdk.ipynb", server="http://test", transport=transport)
+
+
+def test_a_source_hash_is_given_only_with_the_exact_source():
+    _, transport = _make_transport()
+    sources = {"short": "x = 1", "multiline": MULTILINE_SOURCE, "long": LONG_SOURCE}
+    nb = _connect_with_cells(transport, **sources)
+    hashes = {cell_id: hash_text(source) for cell_id, source in sources.items()}
+
+    preview = {cell["id"]: cell.get("source_hash") for cell in nb.status().compact_cells()}
+    assert preview == {"short": hashes["short"], "multiline": None, "long": None}
+
+    whole = nb.status(full_source=True)
+    assert {cell.id: cell.source_hash for cell in whole.cells} == hashes
+    shown = {cell["id"]: cell["source_hash"] for cell in whole.compact_cells(full_source=True)}
+    assert shown == hashes
+    clipped = nb.status().cell("long")
+    assert clipped.source_hash is None
+    assert "source_hash" not in clipped.compact_dict(full_source=True)
+
+
+def test_a_cell_counts_as_read_only_when_its_exact_source_was_displayed():
+    state, transport = _make_transport()
+    nb = _connect_with_cells(transport, multiline=MULTILINE_SOURCE)
+    status = nb.status(full_source=True)
+    state["reads"].clear()
+
+    nb._record_reads(status, {"multiline": "if x: y = 1"})
+    nb._record_reads(status, {"multiline": MULTILINE_SOURCE})
+    nb._record_reads(status, {})
+
+    assert [[read["complete"] for read in reads] for reads in state["reads"]] == [[False], [True]]
+
+
+def test_reads_past_the_servers_limit_are_sent_in_parts():
+    state, transport = _make_transport()
+    nb = _connect_with_cells(transport, first="0")
+    cells = state["notebooks"]["tmp/sdk.ipynb"]["cells"]
+    cells.extend({**cells[0], "id": f"cell-{number}"} for number in range(MAX_READS_PER_REQUEST))
+
+    nb.status()
+
+    assert [len(reads) for reads in state["reads"]] == [MAX_READS_PER_REQUEST, 1]
+
+
+def test_a_write_names_the_text_its_own_handle_last_read_or_wrote():
+    state, transport = _make_transport()
+    nb = _connect_with_cells(transport, a="1", other="2")
+    other = hypernote.connect("tmp/sdk.ipynb", server="http://test", transport=transport)
+    cell = nb.cells["a"]
+
+    cell.clear_outputs()
+    assert cell.source == "1"
+    other.cells["a"].replace("theirs")
+    cell.clear_outputs()
+    cell.move(after="other")
+    cell.replace("mine")
+    cell.replace("mine again")
+    cell.delete(expected_source_hash="given")
+    nb.cells.insert_code("3", id="a").delete()
+
+    assert state["if_match"] == [
+        None,
+        None,
+        f'"{hash_text("1")}"',
+        f'"{hash_text("1")}"',
+        f'"{hash_text("1")}"',
+        f'"{hash_text("mine")}"',
+        '"given"',
+        f'"{hash_text("3")}"',
+    ]
+
+
+@pytest.mark.parametrize("options", [{}, {"full": True}], ids=["clipped", "full"])
+def test_a_status_lets_a_handle_write_only_what_it_returned_whole(options):
+    state, transport = _make_transport()
+    nb = _connect_with_cells(transport, long=LONG_SOURCE)
+
+    nb.status(**options)
+    nb.cells["long"].clear_outputs()
+
+    assert state["if_match"] == [f'"{hash_text(LONG_SOURCE)}"' if options else None]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'conflict at the proxy: "current_source" is locked',
+        '{"current_source": "1"}',
+        '["current_source"]',
+    ],
+    ids=["text", "other-object", "list"],
+)
+def test_a_conflict_that_is_no_stale_cell_is_a_plain_error(body):
+    _, transport = _make_transport()
+    _connect_with_cells(transport, a="1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            return httpx.Response(409, request=request, text=body)
+        return transport.handle_request(request)
+
+    nb = hypernote.connect(
+        "tmp/sdk.ipynb", server="http://test", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(HypernoteError, match="409: ") as conflict:
+        nb.cells["a"].replace("2")
+    assert not isinstance(conflict.value, StaleCellError)

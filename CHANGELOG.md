@@ -6,12 +6,23 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- `edit replace` and `edit delete`, and the SDK and HTTP calls behind them, need the
-  writer to have read a cell that has text, or to have written it, since the server
-  started. Before, a cell nobody had read could be overwritten unseen.
-- Sending `GET .../cells`, `.../cells/ID` or `.../document` counts as reading the cells
-  it returns. A client that does not show them adds `peek=1`, and reports what it did
-  show to `POST .../reads`.
+- `edit replace`, `edit delete`, `edit move` and `edit clear-outputs`, and the SDK and
+  HTTP calls behind them, need the writer to have read a cell that has text, or to have
+  written it, since the server started. Before, a cell nobody had read could be
+  overwritten unseen.
+- A `GET` of a cell, the cells or the document counts as reading them only with `peek=0`.
+  Clients up to 0.7.0 never send it, so against this server they can only change cells
+  that they wrote themselves or that are empty: upgrade them together with the server.
+- `cat --full --human` and `status --full --human` print a cell's source line by line.
+  Before, they joined its lines into one.
+
+### Added
+
+- A write can name the text it is based on: `--expected-source-hash` in the four `edit`
+  commands, `expected_source_hash=` in the SDK, and `If-Match` over HTTP. It is refused
+  when the cell holds any other text, even when agents share an actor id. `cat` and
+  `status` print the `source_hash` of each cell they show exactly, a cell's `ETag` is the
+  same hash, and the SDK sends it by itself for cells it read.
 
 ### Fixed
 
@@ -19,7 +30,11 @@ All notable changes to this project will be documented in this file.
   read it. Replacing, deleting or moving such a cell, or clearing its outputs, is
   refused with the cell's current text and changes nothing, whoever changed the cell:
   a person in JupyterLab, another agent or an edit to the file. The CLI exits 1, the
-  SDK raises `StaleCellError`, and HTTP answers 409 with `current_source`.
+  SDK raises `StaleCellError`, and HTTP answers 409 with `current_source` and
+  `current_source_hash`.
+- An HTTP request whose body is not a JSON object is refused with a 400 and changes
+  nothing. Before, a broken body counted as an empty one, so a write could go through
+  without the `expected_source_hash` it named. An empty body still means no options.
 - Replacing a cell's source or clearing its outputs keeps what a person is typing in
   that cell at the same moment. Before, the whole cell was swapped for a new one.
 - A cell run in JupyterLab right after its kernel started or restarted keeps all its

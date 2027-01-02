@@ -73,15 +73,26 @@ Jupyter shared document + kernel/session primitives
 - a cell id names one cell: inserts and new notebooks that repeat an id are
   refused with HTTP 409
 - an edit resolves every cell it names before it changes the document
-- a write to an existing cell passes one check, `_writable_cell_index` in
-  `execution_orchestrator.py`: the cell's text must hash to what the writer last read or
-  wrote, as the ledger recorded it per notebook, actor and cell. The check first takes in
-  a change to the file, and nothing is awaited between it and the change. A new endpoint
-  that changes a cell must pass a `WriteGuard` to it
-- a read is what a client showed, not what it fetched. A plain `GET` counts; the SDK and
-  CLI send `peek=1` for their own lookups, such as the one `nb.cells[id]` makes right
-  before a write, and report what they showed to `POST .../reads`. A clipped read is
-  never recorded, not even as an actor's first, since the clip may hide someone's text
+- a write to an existing cell (`PATCH`, `DELETE`, `move`, `clear-outputs`) passes one
+  check, `_writable_cell_index` in `execution_orchestrator.py`: the cell's text must hash
+  to what the writer knows. That is the hash the request names, in `If-Match` or as
+  `expected_source_hash` in its body, or else what the ledger recorded that its actor last
+  read or wrote. An actor with no record may only write to an empty cell. The check first
+  takes in a change to the file, and nothing is awaited between it and the change. A new
+  endpoint that changes a cell must pass a `WriteGuard` to it
+- the named hash wins over the ledger, because two agents may share an actor id, and then
+  the ledger holds the last read of either. A cell's `ETag` is that hash. It covers the
+  text alone, so it never answers `If-None-Match` with a 304. After a write it is the hash
+  of the text the writer knows, not of what someone typed since. An `If-Match` that names
+  no single text (`*`, a weak tag, a list) is a 400
+- a read is what a client showed, not what it fetched, so a bare `GET` counts for nothing:
+  clients up to 0.7.0 send one right before each write. `peek=0` makes a `GET` count, and
+  the SDK and CLI report what they showed to `POST .../reads`. A read counts only when the
+  shown text is exactly the cell's: a clipped preview, or one with its lines joined, may
+  hide someone's text
+- the ledger keeps the 10,000 most recently used reads, and drops those of a deleted cell.
+  A dropped read only means that the cell must be read again. Reads survive
+  `evict_notebook`, so an agent can restart the kernel and then fix its own cell
 - an accepted replace or clear rewrites the cell in place. Swapping it for a new one
   would drop keystrokes that are still on their way from an open tab
 
