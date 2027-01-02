@@ -459,8 +459,9 @@ async def test_the_text_a_write_expects_wins_over_the_last_read_of_its_actor(mon
     before = document.get()
     current, outdated = hash_text("source of a"), hash_text("what the agent read")
 
-    with pytest.raises(StaleCellError):
-        await write(accessor, "a", WriteGuard("demo.ipynb", "agent", "a", current, outdated))
+    for expected in (outdated, ""):
+        with pytest.raises(StaleCellError):
+            await write(accessor, "a", WriteGuard("demo.ipynb", "agent", "a", current, expected))
 
     assert document.get() == before
     await write(accessor, "a", WriteGuard("demo.ipynb", "agent", "a", None, current))

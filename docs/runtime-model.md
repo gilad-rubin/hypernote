@@ -24,7 +24,9 @@ Hypernote-owned control-plane state is intentionally ephemeral:
 - job records are for live coordination and recent status, not durable audit history
 - cell attribution currently lives in the same in-memory control plane
 - stopping a runtime, GC eviction, or restarting the server clears that control-plane state
-- what each actor last read of a cell is kept there too, but only a server restart clears it
+- what each actor last read of a cell is kept there too, but outlives the runtime: it is
+  cleared by a server restart or by deleting the cell, and past 10,000 reads the least
+  recently used is dropped
 
 A runtime is stopped after an hour in which its kernel ran nothing, however it was
 opened: by a run, `runtime.ensure()`, `restart()` or `hypernote runtime ensure`. A

@@ -50,10 +50,16 @@ class BaseHypernoteHandler(APIHandler):
         return actor_id, actor_type
 
     def get_json_body(self) -> dict[str, Any]:
-        try:
-            return json.loads(self.request.body) if self.request.body else {}
-        except (json.JSONDecodeError, TypeError):
+        if not self.request.body.strip():
             return {}
+        not_an_object = tornado.web.HTTPError(400, reason="the body must be a JSON object")
+        try:
+            body = json.loads(self.request.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise not_an_object from exc
+        if not isinstance(body, dict):
+            raise not_an_object
+        return body
 
     def write_json(self, data: Any, status: int = 200) -> None:
         self.set_status(status)
@@ -105,10 +111,8 @@ class BaseHypernoteHandler(APIHandler):
         """A cell's ETag covers its text alone, so it can't say that outputs are unchanged."""
         return self._cell_etag is None and super().check_etag_header()
 
-    def expected_source_hash(self, body: object) -> str | None:
+    def expected_source_hash(self, body: Mapping[str, object]) -> str | None:
         """Read the text a write expects, from `If-Match`, its body or both when they agree."""
-        if not isinstance(body, dict):
-            raise tornado.web.HTTPError(400, reason="the body must be a JSON object")
         expected = set()
         if_match = self.request.headers.get("If-Match")
         if if_match is not None:
@@ -125,7 +129,11 @@ class BaseHypernoteHandler(APIHandler):
         return expected.pop() if expected else None
 
     async def write_guard(
-        self, orch: ExecutionOrchestrator, notebook_id: str, cell_id: str, body: object
+        self,
+        orch: ExecutionOrchestrator,
+        notebook_id: str,
+        cell_id: str,
+        body: Mapping[str, object],
     ) -> WriteGuard:
         actor_id, _ = self.get_actor()
         expected_source_hash = self.expected_source_hash(body)
@@ -291,20 +299,22 @@ class NotebookReadsHandler(BaseHypernoteHandler):
         malformed = tornado.web.HTTPError(
             400, reason="cells must list an id, source_hash and complete for each cell"
         )
+        cells = self.get_json_body().get("cells")
+        if not isinstance(cells, list):
+            raise malformed
+        if len(cells) > MAX_READS_PER_REQUEST:
+            raise tornado.web.HTTPError(
+                400, reason=f"cells must list at most {MAX_READS_PER_REQUEST} cells"
+            )
         try:
-            cells = self.get_json_body()["cells"]
             reads = [(read["id"], read["source_hash"], read["complete"]) for read in cells]
         except (KeyError, TypeError) as exc:
             raise malformed from exc
-        if not isinstance(cells, list) or not all(
+        if not all(
             isinstance(cell_id, str) and _is_source_hash(source_hash) and isinstance(complete, bool)
             for cell_id, source_hash, complete in reads
         ):
             raise malformed
-        if len(reads) > MAX_READS_PER_REQUEST:
-            raise tornado.web.HTTPError(
-                400, reason=f"cells must list at most {MAX_READS_PER_REQUEST} cells"
-            )
         existing_ids = await orch.notebook_accessor.cell_ids(notebook_id)
         whole_reads = {
             cell_id: source_hash

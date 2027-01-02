@@ -70,8 +70,7 @@ class NotCodeCellError(ValueError):
 class WriteGuard:
     """Refuses a write to a cell whose current text its writer does not know.
 
-    The text a writer says it expects wins over the last read of its actor id, which
-    another writer with the same id may have made."""
+    The text a write names wins over the last read of its actor id, which others may share."""
 
     notebook_id: str
     actor_id: str
@@ -82,7 +81,9 @@ class WriteGuard:
     @property
     def known_source_hash(self) -> str:
         """The text the writer knows: a cell it never read may only be written while empty."""
-        return self.expected_source_hash or self.last_read_hash or hash_text("")
+        if self.expected_source_hash is not None:
+            return self.expected_source_hash
+        return hash_text("") if self.last_read_hash is None else self.last_read_hash
 
     def require_current(self, source: str) -> None:
         """Raise unless the cell still has the text its writer knows."""

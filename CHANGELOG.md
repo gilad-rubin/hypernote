@@ -32,6 +32,9 @@ All notable changes to this project will be documented in this file.
   a person in JupyterLab, another agent or an edit to the file. The CLI exits 1, the
   SDK raises `StaleCellError`, and HTTP answers 409 with `current_source` and
   `current_source_hash`.
+- An HTTP request whose body is not a JSON object is refused with a 400 and changes
+  nothing. Before, a broken body counted as an empty one, so a write could go through
+  without the `expected_source_hash` it named. An empty body still means no options.
 - Replacing a cell's source or clearing its outputs keeps what a person is typing in
   that cell at the same moment. Before, the whole cell was swapped for a new one.
 - A cell run in JupyterLab right after its kernel started or restarted keeps all its

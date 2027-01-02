@@ -150,13 +150,9 @@ class MemoryLedgerPolicy:
 
 
 class MemoryLedger:
-    """In-memory notebook-scoped ledger.
+    """In-memory ledger of recent jobs, attribution and cell reads.
 
-    Jobs remain queryable while a notebook runtime is alive and retain a small
-    bounded recent history. Notebook eviction clears both jobs and attribution,
-    and keeps cell reads. Those are bounded: past the cap, the least recently used
-    one is dropped, and its actor must read the cell again before it writes.
-    """
+    Evicting a notebook clears all but its reads, which drop the least recently used."""
 
     def __init__(self, policy: MemoryLedgerPolicy | None = None):
         self._policy = policy or MemoryLedgerPolicy()

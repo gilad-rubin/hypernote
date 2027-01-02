@@ -1579,6 +1579,64 @@ async def test_an_unclear_expected_text_is_refused(jupyter_api, live_server: Liv
     assert write({"If-Match": current}, agreeing) == 200
 
 
+NOT_JSON_OBJECTS = {
+    "malformed": b'{"expected_source_hash": "bad"',
+    "invalid utf-8": b"\xff",
+    "list": b"[]",
+    "null": b"null",
+}
+
+
+def _status_and_reason(response: httpx.Response) -> tuple[int, str]:
+    return response.status_code, response.reason_phrase
+
+
+@pytest.mark.parametrize("body", NOT_JSON_OBJECTS.values(), ids=NOT_JSON_OBJECTS.keys())
+@pytest.mark.parametrize("operation", WRITES)
+async def test_a_write_whose_body_is_no_json_object_changes_nothing(
+    jupyter_api, live_server: LiveServer, operation, body
+):
+    path = f"bad-body-{uuid.uuid4().hex}.ipynb"
+    output = {"output_type": "stream", "name": "stdout", "text": "ran"}
+    ran = {**code_cell("step", "print('ran')"), "execution_count": 1, "outputs": [output]}
+    await create_notebook(jupyter_api, path, ran, code_cell("other", "2"))
+    client = HttpAgent(live_server, path).client
+    method, route, unnamed_status = {
+        "replace": ("PATCH", "", 400),
+        "delete": ("DELETE", "", 200),
+        "move": ("POST", "/move", 200),
+        "clear-outputs": ("POST", "/clear-outputs", 200),
+    }[operation]
+    url = f"/cells/step{route}"
+    before = client.get("/cells?peek=0").raise_for_status().json()
+    assert before["cells"][0]["outputs"]
+
+    refused = client.request(method, url, content=body)
+
+    assert client.get("/cells").json() == before
+    assert _status_and_reason(refused) == (400, "the body must be a JSON object")
+    assert client.request(method, url, content=b"").status_code == unnamed_status
+    assert (client.get("/cells").json() == before) is (operation == "replace")
+
+
+@pytest.mark.parametrize("body", NOT_JSON_OBJECTS.values(), ids=NOT_JSON_OBJECTS.keys())
+async def test_a_body_that_is_no_json_object_creates_nothing(
+    jupyter_api, live_server: LiveServer, body
+):
+    path, _ = await _notebook_with(jupyter_api, "bad-create", step="1")
+    agent = HttpAgent(live_server, path)
+    absent = HttpAgent(live_server, f"absent-{path}")
+
+    inserted = agent.client.post("/cells", content=body)
+    created = absent.client.put("/document", content=body)
+
+    assert _live_texts(live_server, path) == {"step": "1"}
+    assert not (live_server.root_dir / f"absent-{path}").exists()
+    for refused in (inserted, created):
+        assert _status_and_reason(refused) == (400, "the body must be a JSON object")
+    assert agent.client.post("/cells", content=b" \n").status_code == 201
+
+
 @pytest.mark.parametrize("command", ["cat", "status"])
 async def test_a_short_cell_shown_on_one_line_has_not_been_read(
     jupyter_api, live_server: LiveServer, command

@@ -452,9 +452,10 @@ def _validate_brief_run_flags(
         )
 
 
-def _displayed_sources(cells: Iterable[Mapping[str, str]]) -> dict[str, str | None]:
+def _displayed_sources(cells: Iterable[Mapping[str, object]]) -> dict[str, str | None]:
     """The text a command prints of each cell: its source if there, else the preview."""
-    return {cell["id"]: cell.get("source", cell.get("source_preview")) for cell in cells}
+    sources = {str(cell["id"]): cell.get("source", cell.get("source_preview")) for cell in cells}
+    return {cell_id: text if isinstance(text, str) else None for cell_id, text in sources.items()}
 
 
 def _build_cat_payload(

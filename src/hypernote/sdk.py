@@ -1035,8 +1035,7 @@ class CellHandle:
     def replace(self, source: str, *, expected_source_hash: str | None = None) -> CellHandle:
         """Change the cell's text, unless it changed since this notebook handle last read it.
 
-        Pass `expected_source_hash`, such as a status's `source_hash`, to name the text
-        this write is based on instead."""
+        `expected_source_hash` names the text this write is based on instead."""
         quoted_cell_id = urllib.parse.quote(self.id, safe="")
         response = self._notebook._request(
             "PATCH",
