@@ -25,7 +25,8 @@ Jupyter shared document + kernel/session primitives
 - Notebook reads and writes must go through the shared-document path.
 - Execution must resolve cell source from the same document model the UI sees.
 - Servers launched by `setup serve` use Jupyter's temporary RTC collaboration journal;
-  the `.ipynb` file is the durable notebook artifact.
+  the `.ipynb` file is the durable notebook artifact. A tab from before a server restart
+  must reload (see [Tabs that outlive the server](#tabs-that-outlive-the-server)).
 - JupyterLab is the supported integration environment. Opening a Lab tab is optional,
   but Hypernote still runs through the Hypernote-enabled JupyterLab server and shared
   document path.
@@ -83,6 +84,32 @@ Jupyter shared document + kernel/session primitives
   never recorded, not even as an actor's first, since the clip may hide someone's text
 - an accepted replace or clear rewrites the cell in place. Swapping it for a new one
   would drop keystrokes that are still on their way from an open tab
+
+## Tabs that outlive the server
+
+Yjs merges two copies of a document by their edit history. A server that restarts with a
+temporary journal reads the notebook from its file into a new history, so a tab that
+still holds the old one shares nothing with it, and merging the two keeps the cells of
+both: 5 cells become 10.
+
+jupyter-server-ydoc 2.3 lists the sessions of earlier servers in
+`.jupyter/collaboration_sessions.json` under the root folder and lets their tabs
+reconnect, which is right only while the history is kept as well. So
+`reject_tabs_whose_history_is_gone` (`collaboration_sessions.py`) keeps no list when the
+journal ends with the server: a temporary one or an in-memory SQLite one. An old tab is
+then an unknown session, which Jupyter closes before it merges anything, and JupyterLab
+asks to reload it. Versions before 2.3 did this for every old tab.
+
+- Keeping the journal in the project would also keep the history, but the project folder
+  must hold no collaboration database, and the `.ipynb` file is the durable artifact.
+- The list is neither read nor written, rather than deleted when the server starts. A
+  later server with a project journal then does not find a session whose history was
+  temporary, and the sessions of an earlier one stay listed.
+- It is set up in the extension's `initialize_settings`, before the server listens,
+  because an open tab reconnects the moment it can. It applies to `setup serve` and to
+  any other JupyterLab start that loads the extension.
+- A server whose journal is in the project keeps Jupyter's behavior: the tab reconnects
+  without a reload.
 
 ## Bounded observation path
 
@@ -262,7 +289,14 @@ never arrives once the process is gone. Each way to lose a kernel reaches
   dies early restarts on new ports.
 - **Restart from Lab.** The route override below evicts the state.
 - **Shutdown, or too many failed restarts.** The kernel leaves the kernel
-  manager, which the poll loop checks every second.
+  manager, and `release_stopped_kernels` evicts the state at that moment. It wraps
+  `remove_kernel`, which Jupyter calls for every one of these: a Hypernote stop, the
+  kernel and session `DELETE` routes, the idle culler, the server's own shutdown and a
+  kernel that died too often. nbmodel closes a client only when it is asked to, so
+  without this each stopped kernel leaves a ZMQ context, its threads and its sockets,
+  which go on reconnecting to ports that a later kernel may get. A gateway's manager
+  can also drop a kernel without `remove_kernel`; such a client is evicted when the
+  next client is made.
 - **Crash without autorestart.** The poll loop gives up once the process has
   been dead for 10 seconds, long enough not to mistake a restart for a death.
 

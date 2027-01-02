@@ -611,9 +611,12 @@ class ExecutionOrchestrator:
             try:
                 result = self._stack.get(kernel_id, request_uid)
             except ValueError as exc:
-                raise KernelDiedError(
-                    "The kernel died or was restarted before this cell finished."
-                ) from exc
+                ending = (
+                    "died or was restarted"
+                    if self._runtime_mgr.has_kernel(kernel_id)
+                    else "was shut down"
+                )
+                raise KernelDiedError(f"The kernel {ending} before this cell finished.") from exc
             input_request = None if result is None else result.get("input_request")
             if result is not None and input_request is None:
                 self._awaiting_input_signatures.pop(job_id, None)

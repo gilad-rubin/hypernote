@@ -36,6 +36,8 @@ This module provides these operations against a `jupyter_client`
 * `reset_subshell_state(client)` — clears the cached subshell ids so the next
   `ensure_subshell` requests a fresh one. Required after kernel restart,
   because the old subshell does not survive the new kernel process.
+* `release_stopped_kernels(execution_stack, kernel_manager)` — closes the client of
+  every kernel that leaves the kernel manager, whoever stopped it.
 * `register_restart_hook(kernel_manager, kernel_id, client, execution_stack)` —
   installs a Jupyter kernel-restart callback that calls
   `cleanup_after_restart`, so an autorestart leaves neither a stale subshell id
@@ -57,11 +59,13 @@ back to the main shell.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import queue
 import time
 import uuid
-from typing import Any
+from collections.abc import Callable, Container
+from typing import Any, Protocol
 
 from jupyter_server.gateway.managers import GatewayKernelClient
 from jupyter_server_nbmodel.execution_stack import NO_RESULT
@@ -75,6 +79,7 @@ _RESTART_HOOK_ATTR = "_hypernote_restart_hook_installed"
 _ORIGINAL_EXECUTE_ATTR = "_hypernote_original_execute"
 _CONNECT_ON_EXECUTE_ATTR = "_hypernote_connect_on_execute_installed"
 _CONNECT_TASK_ATTR = "_hypernote_connect_task"
+_RELEASES_CLIENT_ATTR = "_hypernote_releases_client"
 _SUBSHELL_TIMEOUT_SECONDS = 5.0
 _INTERRUPT_WAIT_SECONDS = 2.0
 _PROCESS_TIMEOUT_SECONDS = 10.0
@@ -122,9 +127,53 @@ def connect_before_first_run(execution_stack: Any, kernel_manager: Any) -> None:
         if not hasattr(client, _CONNECT_ON_EXECUTE_ATTR):
             _connect_on_execute(client, kernel_id, execution_stack)
             register_restart_hook(kernel_manager, kernel_id, client, execution_stack)
+            evict_stopped_kernels(execution_stack, kernel_manager)
         return client
 
     execution_stack._get_client = get_connecting_client  # noqa: SLF001
+
+
+class KernelRegistry(Container[str], Protocol):
+    """The part of Jupyter's kernel manager that forgets a stopped kernel."""
+
+    remove_kernel: Callable[[str], object]
+
+
+def release_stopped_kernels(execution_stack: object, kernel_manager: KernelRegistry) -> None:
+    """Close a kernel's nbmodel client as soon as the kernel manager drops the kernel.
+
+    Idempotent. Why it sits on ``remove_kernel``: ``dev/current-architecture.md``."""
+    remove_kernel = kernel_manager.remove_kernel
+    if getattr(remove_kernel, _RELEASES_CLIENT_ATTR, False):
+        return
+
+    @functools.wraps(remove_kernel)
+    def remove_and_release(kernel_id: str) -> object:
+        removed = remove_kernel(kernel_id)
+        if kernel_id in _kernel_clients(execution_stack):
+            _release_client(execution_stack, kernel_id)
+        return removed
+
+    setattr(remove_and_release, _RELEASES_CLIENT_ATTR, True)
+    kernel_manager.remove_kernel = remove_and_release
+
+
+def evict_stopped_kernels(execution_stack: object, running_kernels: Container[str]) -> None:
+    for kernel_id in list(_kernel_clients(execution_stack)):
+        if kernel_id not in running_kernels:
+            _release_client(execution_stack, kernel_id)
+
+
+def _kernel_clients(execution_stack: object) -> dict[str, object]:
+    return getattr(execution_stack, "_ExecutionStack__kernel_clients")
+
+
+def _release_client(execution_stack: object, kernel_id: str) -> None:
+    """Clean up after a stopped kernel; a failure must not reach Jupyter's own teardown."""
+    try:
+        cleanup_after_restart(execution_stack, kernel_id)
+    except Exception:
+        logger.exception("could not release the client of stopped kernel %s", kernel_id)
 
 
 def _connect_on_execute(client: Any, kernel_id: str, execution_stack: Any) -> None:
@@ -548,9 +597,10 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
     """Tear down nbmodel and Hypernote state for a kernel process that is gone.
 
     Called from the explicit-restart route override, from the autorestarter
-    callback, when a job finds that its kernel died or was removed, and when a
-    client could not connect because its kernel is gone. Never because a caller
-    gave up waiting: the state is shared by everyone who uses the kernel.
+    callback, when a kernel leaves the kernel manager, when a job finds that its
+    kernel died, and when a client could not connect because its kernel is gone.
+    Never because a caller gave up waiting: the state is shared by everyone who
+    uses the kernel.
 
     nbmodel keeps a kernel client and an asyncio worker task per kernel_id.
     After restart the old client's ZMQ channels point to the dead process and
@@ -559,7 +609,8 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
 
     We:
       1. Cancel and remove the worker task.
-      2. Cancel the cached client's connect task, stop its channels and remove it.
+      2. Cancel the cached client's connect task, stop its channels, destroy its ZMQ
+         context, whose threads and file descriptors outlive the channels, and remove it.
       3. Reset Hypernote's subshell-id cache on the (now removed) client so
          the next run builds a fresh subshell on the new kernel.
     """
@@ -581,6 +632,13 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
                 connect_task.cancel()
             try:
                 client.stop_channels()
+                context = getattr(client, "context", None)
+                if (
+                    getattr(client, "_created_context", False)
+                    and context is not None
+                    and not context.closed
+                ):
+                    context.destroy(linger=0)
             except Exception:
                 logger.debug("could not stop_channels on stale client", exc_info=True)
             reset_subshell_state(client)
@@ -607,4 +665,4 @@ def cleanup_after_restart(execution_stack: Any, kernel_id: str) -> None:
     if pending is not None:
         pending.pop(kernel_id, None)
 
-    logger.info("cleared Hypernote/nbmodel state for restarted kernel %s", kernel_id)
+    logger.info("cleared Hypernote/nbmodel state for kernel %s", kernel_id)

@@ -207,6 +207,18 @@ HYPERNOTE_INTEGRATION=1 uv run python -m pytest -q tests/test_live_server.py
 uv run python -m pytest -q tests/test_browser_regression.py
 ```
 
+Jupyter refuses to start as root, the user of most cloud and CI containers. The tests
+pass `--ServerApp.allow_root=True` themselves when they run as root. A server you start
+by hand there needs it from you:
+
+```bash
+uv run jupyter lab --allow-root  # or --ServerApp.allow_root=True
+# setup serve takes no Jupyter options, so give it the same setting in a config folder:
+export JUPYTER_CONFIG_DIR="$(mktemp -d)"
+echo '{"ServerApp": {"allow_root": true}}' > "$JUPYTER_CONFIG_DIR/jupyter_server_config.json"
+uv run hypernote setup serve --no-browser
+```
+
 Before opening or updating a PR for a cross-surface change, do a short contract
 pass:
 

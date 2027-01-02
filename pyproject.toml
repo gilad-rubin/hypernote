@@ -38,6 +38,7 @@ dev = [
     "pytest-cov>=5.0",
     "pytest-xdist>=3.6",
     "playwright>=1.40",
+    "psutil>=5.9",
     "pyright>=1.1.408",
     "ruff>=0.8",
 ]

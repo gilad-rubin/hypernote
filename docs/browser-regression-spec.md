@@ -81,6 +81,11 @@ Notebook edits and execution must use one logical document truth, regardless of 
 - JupyterLab's Restart button (or `notebook:restart-kernel`) leaves the kernel ready to run new cells: a subsequent SDK `cell.run()` against the restarted kernel succeeds rather than hanging on a stale nbmodel worker.
 - Both actions go through the standard Lab routes (`POST /api/kernels/{id}/interrupt` and `POST /api/kernels/{id}/restart`); Hypernote intercepts those routes server-side, so no Lab frontend extension is required.
 
+### Tabs open across a server restart
+
+- A tab that was open when the server stopped never adds its copy of the cells to the notebook the new server loads: the cell count stays the same in the tab, in the shared document and in the file.
+- The tab says "Session expired" and offers to reload. After the reload, editing and running cells work, in every tab that was open.
+
 ## End-to-End Scenarios
 
 ### Scenario A: Closed notebook

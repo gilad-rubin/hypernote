@@ -27,6 +27,7 @@ class LiveServer:
     base_url: str
     root_dir: Path
     token: str
+    pid: int
 
 
 def _free_port() -> int:
@@ -35,22 +36,34 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _allow_root_options() -> list[str]:
+    """Jupyter refuses to start as root, the user of most containers, without this."""
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return ["--ServerApp.allow_root=True"] if is_root else []
+
+
 @contextmanager
 def _running_server(
-    root_dir: Path, *options: str, ready_path: str = "/hypernote/api/jobs"
+    root_dir: Path,
+    *options: str,
+    ready_path: str = "/hypernote/api/jobs",
+    port: int | None = None,
+    token: str = "",
 ) -> Iterator[LiveServer]:
     log_path = root_dir / "jupyter.log"
-    port = _free_port()
+    port = port or _free_port()
     base_url = f"http://127.0.0.1:{port}"
 
     cmd = _serve_command(
         root=root_dir,
         host="127.0.0.1",
         port=port,
-        token="",
+        token=token,
         no_browser=True,
     )
-    cmd.extend(options)
+    overridden = {option.partition("=")[0] for option in options}
+    cmd = [argument for argument in cmd if argument.partition("=")[0] not in overridden]
+    cmd.extend([*_allow_root_options(), *options])
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, (str(Path(__file__).parents[1]), env.get("PYTHONPATH")))
@@ -66,7 +79,6 @@ def _running_server(
 
     try:
         deadline = time.monotonic() + 60
-        token: str | None = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(
@@ -105,8 +117,7 @@ def _running_server(
                 + log_path.read_text(errors="ignore")
             )
 
-        assert token is not None
-        yield LiveServer(base_url=base_url, root_dir=root_dir, token=token)
+        yield LiveServer(base_url=base_url, root_dir=root_dir, token=token, pid=process.pid)
     finally:
         process.terminate()
         try:

@@ -564,6 +564,7 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "playwright" },
+    { name = "psutil" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -584,6 +585,7 @@ requires-dist = [
     { name = "jupyter-server-ydoc", specifier = ">=1.0,<2.4" },
     { name = "jupyterlab", specifier = ">=4.6.1" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.40" },
+    { name = "psutil", marker = "extra == 'dev'", specifier = ">=5.9" },
     { name = "pycrdt", specifier = ">=0.12" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.408" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
