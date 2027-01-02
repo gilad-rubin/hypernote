@@ -28,7 +28,9 @@ def reject_tabs_whose_history_is_gone(ydoc_extension: YDocExtension) -> None:
 
 
 def _no_session_store(root_dir: str) -> Path:
-    """What jupyter-server-ydoc itself uses when it cannot keep the list."""
+    """What ydoc itself uses when it cannot keep the list. It is set for the whole process,
+    once or many times alike, because ydoc has no setting for the list and its session id
+    is one per process as well."""
     return Path(os.devnull)
 
 

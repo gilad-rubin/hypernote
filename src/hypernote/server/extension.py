@@ -54,10 +54,10 @@ class HypernoteExtension(ExtensionApp):
         # single in-flight initialization rather than each running it.
         self._init_event: asyncio.Event | None = None
         self._init_error: BaseException | None = None
-        assert self.serverapp is not None
-        extensions = self.serverapp.extension_manager.extension_apps
-        for ydoc_extension in extensions.get(YDOC_EXTENSION_NAME, set()):
-            reject_tabs_whose_history_is_gone(ydoc_extension)
+        if self.serverapp is not None:
+            extensions = self.serverapp.extension_manager.extension_apps
+            for ydoc_extension in extensions.get(YDOC_EXTENSION_NAME, set()):
+                reject_tabs_whose_history_is_gone(ydoc_extension)
 
     async def _start_jupyter_server_extension(self, serverapp) -> None:
         """Validate the pinned nbmodel contract and prepare it for runs from any client."""

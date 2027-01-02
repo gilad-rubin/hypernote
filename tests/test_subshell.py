@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import queue
 import signal
@@ -412,6 +413,89 @@ def test_cleanup_after_restart_is_safe_when_kernel_unknown():
             self._ExecutionStack__pending_inputs: dict = {}
 
     cleanup_after_restart(_EmptyStack(), "unknown-kernel")  # should not raise
+
+
+class _StubRegistry(dict):
+    """A kernel manager that only knows which kernels run."""
+
+    def remove_kernel(self, kernel_id: str) -> object:
+        return self.pop(kernel_id)
+
+
+def _stack_with_clients(*kernel_ids: str) -> SimpleNamespace:
+    clients = {
+        kernel_id: SimpleNamespace(stop_channels=lambda: None, execute_interactive=None)
+        for kernel_id in kernel_ids
+    }
+    return SimpleNamespace(
+        _get_client=clients.__getitem__,
+        _ExecutionStack__kernel_clients=clients,
+        _ExecutionStack__workers={},
+    )
+
+
+def _worker_that_fails() -> SimpleNamespace:
+    def done() -> bool:
+        raise RuntimeError("the worker broke")
+
+    return SimpleNamespace(done=done)
+
+
+def test_releasing_stopped_kernels_twice_wraps_the_kernel_manager_once():
+    registry, stack = _StubRegistry(), _stack_with_clients()
+
+    release_stopped_kernels(stack, registry)
+    remove_kernel = registry.remove_kernel
+    release_stopped_kernels(stack, registry)
+
+    assert registry.remove_kernel is remove_kernel
+    assert remove_kernel.__name__ == "remove_kernel"
+
+
+def test_removing_a_kernel_releases_its_client_alone():
+    registry = _StubRegistry(removed="its manager", running="another manager")
+    stack = _stack_with_clients("removed", "running", "unknown to the manager")
+    release_stopped_kernels(stack, registry)
+
+    assert registry.remove_kernel("removed") == "its manager"
+
+    assert list(stack._ExecutionStack__kernel_clients) == ["running", "unknown to the manager"]
+
+
+def test_a_failed_release_does_not_break_the_removal_of_a_kernel(caplog):
+    registry, stack = _StubRegistry(broken="its manager"), _stack_with_clients("broken")
+    stack._ExecutionStack__workers["broken"] = _worker_that_fails()
+    release_stopped_kernels(stack, registry)
+
+    assert registry.remove_kernel("broken") == "its manager"
+
+    assert "could not release the client of stopped kernel broken" in caplog.text
+    assert "the worker broke" in caplog.text
+
+
+def test_a_failed_release_does_not_stop_a_new_kernels_client(caplog):
+    registry = _StubRegistry(new="its manager")
+    stack = _stack_with_clients("broken", "gone", "new")
+    client = stack._ExecutionStack__kernel_clients["new"]
+    stack._ExecutionStack__workers["broken"] = _worker_that_fails()
+    connect_before_first_run(stack, registry)
+
+    assert stack._get_client("new") is client
+
+    assert "gone" not in stack._ExecutionStack__kernel_clients
+    assert "could not release the client of stopped kernel broken" in caplog.text
+
+
+def test_cleanup_after_restart_accepts_a_client_without_a_context(caplog):
+    caplog.set_level(logging.DEBUG, logger="hypernote.server.subshell")
+    stack = _stack_with_clients("k1")
+    client = stack._ExecutionStack__kernel_clients["k1"]
+    client._created_context, client.context = True, None
+
+    cleanup_after_restart(stack, "k1")
+
+    assert stack._ExecutionStack__kernel_clients == {}
+    assert "could not stop_channels" not in caplog.text
 
 
 async def test_restart_hook_evicts_the_dead_kernels_client(kernel_client):

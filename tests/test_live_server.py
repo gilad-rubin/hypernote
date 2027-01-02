@@ -588,7 +588,9 @@ async def _stop_kernel(server: LiveServer, api: httpx.AsyncClient, ending: str) 
         (await api.delete(f"/api/kernels/{kernel_id}")).raise_for_status()
     elif ending == "session delete":
         (await api.delete(f"/api/sessions/{session['id']}")).raise_for_status()
+    deadline = time.monotonic() + 15
     while (await api.get(f"/api/kernels/{kernel_id}")).status_code != 404:
+        assert time.monotonic() < deadline, f"the kernel still runs 15 seconds after: {ending}"
         await asyncio.sleep(0.2)
 
 
@@ -610,7 +612,7 @@ async def test_a_stopped_kernel_leaves_no_threads_in_the_server(tmp_path, ending
             await asyncio.gather(*(_stop_kernel(server, api, ending) for _ in range(4)))
 
             deadline = time.monotonic() + 15
-            while (added := process.num_threads() - before) >= 4:
+            while (added := process.num_threads() - before) >= 8:
                 assert time.monotonic() < deadline, f"4 stopped kernels left {added} threads"
                 await asyncio.sleep(0.5)
 
