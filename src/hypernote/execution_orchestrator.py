@@ -89,7 +89,7 @@ class WriteGuard:
         if self.known_source_hash == hash_text(source):
             return
         if self.expected_source_hash is not None:
-            reason = f"Cell '{self.cell_id}' does not have the source hash '{self.actor_id}' expects"
+            reason = f"Cell '{self.cell_id}' no longer has the text '{self.actor_id}' expects"
         elif self.last_read_hash is None:
             reason = (
                 f"'{self.actor_id}' has not read all of cell '{self.cell_id}' "
