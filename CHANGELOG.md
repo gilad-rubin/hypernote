@@ -35,6 +35,13 @@ All notable changes to this project will be documented in this file.
 - A cell keeps all its output when its notebook file changes outside Jupyter while it
   runs. Before, printed output could be lost, and the job and every later one could
   wait for ever.
+- Restarting the server no longer doubles the cells of a notebook that is open in a
+  browser tab. The tab now says that its session expired and offers to reload, and the
+  reloaded notebook is the saved file. What was typed while the server was down is not
+  in it.
+- A kernel that stops, however it is stopped, no longer leaves its connection open in the
+  server. Before, each one left threads and sockets behind, and a server that had
+  started many kernels used more and more CPU.
 
 ## 0.7.0 - 2026-12-27
 

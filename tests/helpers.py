@@ -20,7 +20,11 @@ from pycrdt import (
     handle_sync_message,
 )
 from tornado.httpclient import HTTPRequest
-from tornado.websocket import WebSocketClientConnection, websocket_connect
+from tornado.websocket import (
+    WebSocketClientConnection,
+    WebSocketClosedError,
+    websocket_connect,
+)
 
 
 def auth_headers(token: str = "") -> dict[str, str]:
@@ -82,8 +86,15 @@ def code_cell(cell_id: str, source: str) -> dict[str, Any]:
 class LabTab:
     """A person's open tab: its own copy of the notebook, synced over Jupyter's websocket."""
 
-    def __init__(self, socket: WebSocketClientConnection):
-        self.notebook = YNotebook()
+    def __init__(
+        self,
+        socket: WebSocketClientConnection,
+        session: dict[str, str],
+        notebook: YNotebook,
+    ):
+        self.notebook = notebook
+        self.session = session
+        self.was_rejected = False
         self._socket = socket
         self._synced = asyncio.Event()
 
@@ -96,9 +107,14 @@ class LabTab:
                 await self._socket.write_message(reply, binary=True)
             if message[1] == YSyncMessageType.SYNC_STEP2:
                 self._synced.set()
+        self.was_rejected = self._socket.close_code == 1003
+        self._synced.set()
 
     async def sync(self) -> None:
-        await self._socket.write_message(create_sync_message(self.notebook.ydoc), binary=True)
+        try:
+            await self._socket.write_message(create_sync_message(self.notebook.ydoc), binary=True)
+        except WebSocketClosedError:
+            pass
         await asyncio.wait_for(self._synced.wait(), timeout=10)
 
     async def type_at_end(self, cell_id: str, text: str) -> str:
@@ -113,20 +129,26 @@ class LabTab:
 
 
 @asynccontextmanager
-async def open_lab_tab(base_url: str, token: str, path: str) -> AsyncIterator[LabTab]:
-    async with httpx.AsyncClient(base_url=base_url, headers=auth_headers(token)) as client:
-        response = await client.put(
-            f"/api/collaboration/session/{urllib.parse.quote(path)}",
-            json={"format": "json", "type": "notebook"},
-        )
-    response.raise_for_status()
-    session = response.json()
+async def open_lab_tab(
+    base_url: str, token: str, path: str, earlier: LabTab | None = None
+) -> AsyncIterator[LabTab]:
+    """Open a tab, or reconnect an ``earlier`` one that still has its copy and its session."""
+    if earlier is None:
+        async with httpx.AsyncClient(base_url=base_url, headers=auth_headers(token)) as client:
+            response = await client.put(
+                f"/api/collaboration/session/{urllib.parse.quote(path)}",
+                json={"format": "json", "type": "notebook"},
+            )
+        response.raise_for_status()
+        session, notebook = response.json(), YNotebook()
+    else:
+        session, notebook = earlier.session, earlier.notebook
     room = f"json:notebook:{session['fileId']}"
     url = f"{base_url.replace('http', 'ws', 1)}/api/collaboration/room/{room}"
     socket = await websocket_connect(
         HTTPRequest(f"{url}?sessionId={session['sessionId']}", headers=auth_headers(token))
     )
-    tab = LabTab(socket)
+    tab = LabTab(socket, session, notebook)
     following = asyncio.create_task(tab.follow())
     try:
         await tab.sync()

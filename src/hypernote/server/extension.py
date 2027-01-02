@@ -10,6 +10,7 @@ from tornado.routing import URLSpec
 from hypernote.actor_ledger import MemoryLedger
 from hypernote.execution_orchestrator import ExecutionOrchestrator, SharedNotebookAccessor
 from hypernote.runtime_manager import RuntimeManager, RuntimePolicy
+from hypernote.server.collaboration_sessions import reject_tabs_whose_history_is_gone
 from hypernote.server.document_cleanup import keep_documents_in_use
 from hypernote.server.handlers import (
     CellAttributionHandler,
@@ -32,7 +33,11 @@ from hypernote.server.handlers import (
     ServerDiagnosticsHandler,
 )
 from hypernote.server.output_trust import trust_executed_cells
-from hypernote.server.subshell import connect_before_first_run, validate_nbmodel_internals
+from hypernote.server.subshell import (
+    connect_before_first_run,
+    release_stopped_kernels,
+    validate_nbmodel_internals,
+)
 
 NBMODEL_EXTENSION_NAME = "jupyter_server_nbmodel"
 YDOC_EXTENSION_NAME = "jupyter_server_ydoc"
@@ -49,6 +54,10 @@ class HypernoteExtension(ExtensionApp):
         # single in-flight initialization rather than each running it.
         self._init_event: asyncio.Event | None = None
         self._init_error: BaseException | None = None
+        assert self.serverapp is not None
+        extensions = self.serverapp.extension_manager.extension_apps
+        for ydoc_extension in extensions.get(YDOC_EXTENSION_NAME, set()):
+            reject_tabs_whose_history_is_gone(ydoc_extension)
 
     async def _start_jupyter_server_extension(self, serverapp) -> None:
         """Validate the pinned nbmodel contract and prepare it for runs from any client."""
@@ -58,6 +67,7 @@ class HypernoteExtension(ExtensionApp):
             execution_stack, ydoc_ext.ywebsocket_server, self.settings["kernel_manager"]
         )
         connect_before_first_run(execution_stack, self.settings["kernel_manager"])
+        release_stopped_kernels(execution_stack, self.settings["kernel_manager"])
         trust_executed_cells(has_unfinished_run)
         # Override Jupyter Server's default kernel-interrupt + restart routes before
         # anyone can use them. Insert at index 0 of the wildcard router so our rule

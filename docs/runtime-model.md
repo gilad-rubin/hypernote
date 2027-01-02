@@ -92,6 +92,9 @@ Native JupyterLab toolbar/keyboard actions are wired transparently:
 - **Crash or shutdown** — the running job ends as `failed`, its cell gets a
   `KernelDied` error output, and the next queued job runs on the restarted
   kernel. Variables from before the crash are gone.
+- **Server restart** — a tab that was open says "Session expired" and offers to reload.
+  Reload shows the notebook as it was last saved; what was typed while the server was
+  down is not in it.
 - **Run a notebook cell from Lab** — nbmodel's Lab extension sends the cell to
   the server, which runs it through the same per-kernel queue as Hypernote's
   cells. It waits for the cell before it, and after Hypernote's first run it

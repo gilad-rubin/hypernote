@@ -29,6 +29,7 @@ uv run python -m pytest -q
   - streaming output while running
   - late-open visibility of already-produced output
   - interactive output of an executed cell, and saved output that must stay untrusted
+  - tabs that stay open while the server restarts
   - assume the `dev` install tier
 
 ## Rules

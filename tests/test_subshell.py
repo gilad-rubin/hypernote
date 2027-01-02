@@ -40,6 +40,7 @@ from hypernote.server.subshell import (
     install_subshell_routing,
     interrupt_subshell,
     register_restart_hook,
+    release_stopped_kernels,
     reset_subshell_state,
     validate_nbmodel_internals,
 )
@@ -439,6 +440,7 @@ async def new_kernel():
     kernel_id = await manager.start_kernel(kernel_name="python3")
     stack = ExecutionStack(manager, None)
     connect_before_first_run(stack, manager)
+    release_stopped_kernels(stack, manager)
     orchestrator: Any = ExecutionOrchestrator(None, RuntimeManager(None, manager), stack, None)
     try:
         yield manager.get_kernel(kernel_id), kernel_id, stack, orchestrator
@@ -507,3 +509,35 @@ async def test_a_restart_ends_every_wait_for_the_old_kernel(new_kernel):
     assert not pending
     with pytest.raises(RuntimeError, match="died or was restarted"):
         await job
+
+
+@pytest.mark.parametrize("ending", ["stopped", "died", "dropped by a gateway"])
+async def test_a_kernel_that_is_gone_keeps_no_client_and_a_running_one_keeps_its_own(
+    new_kernel, ending
+):
+    _kernel, running_id, stack, orchestrator = new_kernel
+    manager = orchestrator._runtime_mgr.kernel_manager
+    gone_id = await manager.start_kernel(kernel_name="python3")
+    for kernel_id in (running_id, gone_id):
+        assert await _printed(stack, kernel_id, stack.put(kernel_id, "print('ran')")) == ["ran"]
+    running_client, gone_client = stack._get_client(running_id), stack._get_client(gone_id)
+
+    if ending == "stopped":
+        await manager.shutdown_kernel(gone_id, now=True)
+    else:
+        kernel = manager.get_kernel(gone_id)
+        await kernel.shutdown_kernel(now=True)
+        if ending == "died":
+            manager.remove_kernel(gone_id)
+        else:
+            manager._kernels.pop(gone_id)
+            next_id = await manager.start_kernel(kernel_name="python3")
+            stack._get_client(next_id)
+
+    assert gone_client.context.closed
+    assert not gone_client.channels_running
+    for name in ("kernel_clients", "workers", "tasks", "execution_results", "pending_inputs"):
+        assert gone_id not in getattr(stack, f"_ExecutionStack__{name}"), name
+    assert stack._get_client(running_id) is running_client
+    cell = stack.put(running_id, "print('still', 'here')")
+    assert await _printed(stack, running_id, cell) == ["still", "here"]

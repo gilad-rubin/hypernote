@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 
 import hypernote
 from hypernote.cli.main import cli
-from tests.conftest import LiveServer
+from tests.conftest import LiveServer, _free_port, _running_server
 from tests.helpers import (
     assert_markers_in_order,
     auth_headers,
@@ -744,6 +744,56 @@ def test_an_agent_cannot_overwrite_what_a_person_typed_in_a_tab(page, live_serve
         lambda: _saved_source(live_server, notebook_path, 1) == "step = 2  # my note, kept",
         timeout=15,
     )
+
+
+def test_tabs_open_across_a_server_restart_do_not_double_the_cells(page, tmp_path):
+    notebook_path = "restarted.ipynb"
+    cell_ids = [f"cell-{number}" for number in range(5)]
+    cells = [code_cell(cell_id, f"{number} * 11") for number, cell_id in enumerate(cell_ids)]
+    tabs = [page, page.context.new_page()]
+    port = _free_port()
+    with _running_server(tmp_path, port=port, token="same-address") as server:
+        _write_notebook(server, notebook_path, *cells)
+        for tab in tabs:
+            _open_notebook(tab, server, notebook_path)
+            _wait_for_cell(tab, "4 * 11")
+
+    with _running_server(tmp_path, port=port, token="same-address") as server:
+        for tab in tabs:
+            _wait_for_condition(
+                lambda: _asks_to_reload(tab) or _cell_count(tab) != 5, timeout=60
+            )
+            assert _cell_count(tab) == 5
+            tab.locator(".jp-Dialog").get_by_role("button", name="Reload").click()
+            _wait_for_cell(tab, "4 * 11")
+
+        cell = tabs[-1].locator(".jp-CodeCell").nth(4)
+        cell.locator(".cm-content").click()
+        tabs[-1].keyboard.press("Control+End")
+        tabs[-1].keyboard.type(" + 1")
+        tabs[-1].keyboard.press("Control+Enter")
+        _wait_for_condition(
+            lambda: _saved_source(server, notebook_path, 4) == "4 * 11 + 1"
+            and _saved_cell(server, notebook_path, 4)["outputs"],
+            timeout=30,
+        )
+        for tab in tabs:
+            _wait_for_output(tab, "45")
+            assert _cell_count(tab) == 5
+        saved = json.loads((tmp_path / notebook_path).read_text())["cells"]
+        assert [saved_cell["id"] for saved_cell in saved] == cell_ids
+
+
+def _asks_to_reload(page) -> bool:
+    """Look for the question, which waits behind JupyterLab's own connection error."""
+    connection_error = page.locator(".jp-Dialog").filter(has_text="Server Connection Error")
+    if connection_error.count():
+        connection_error.get_by_role("button", name="Close", exact=True).click()
+    return page.locator(".jp-Dialog").filter(has_text="Session expired").count() > 0
+
+
+def _cell_count(page) -> int:
+    return page.locator(".jp-Notebook .jp-CodeCell").count()
 
 
 def _saved_source(server: LiveServer, notebook_path: str, index: int) -> str:

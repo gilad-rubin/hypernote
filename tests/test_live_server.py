@@ -6,10 +6,12 @@ import asyncio
 import json
 import time
 import urllib.parse
+import uuid
 from contextlib import asynccontextmanager
 
 import httpx
 import nbformat
+import psutil
 import pytest
 from click.testing import CliRunner
 from jupyter_client import AsyncKernelClient, find_connection_file
@@ -562,6 +564,55 @@ async def test_kernel_shutdown_fails_its_job_and_the_next_run_gets_a_new_kernel(
     following = await _execute(hypernote_api, notebook, "quick")
     assert await _final_status(hypernote_api, following, timeout=20) == "succeeded"
     assert await _kernel_id(hypernote_api, notebook) != kernel_id
+
+
+async def _stop_kernel(server: LiveServer, api: httpx.AsyncClient, ending: str) -> None:
+    """Start a kernel, run a cell on it, and end the kernel the given way."""
+    path, notebook = await _notebook_with(api, f"stopped-{uuid.uuid4().hex}", quick="print(1)")
+    body = {"path": path, "name": path, "type": "notebook", "kernel": {"name": "python3"}}
+    session = (await api.post("/api/sessions", json=body)).raise_for_status().json()
+    kernel_id = session["kernel"]["id"]
+    if ending == "runtime stop":
+        async with httpx.AsyncClient(
+            base_url=f"{server.base_url}/hypernote/api",
+            headers=hypernote_headers(server.token),
+            timeout=30,
+        ) as hypernote_api:
+            job = await _execute(hypernote_api, notebook, "quick")
+            assert await _final_status(hypernote_api, job, timeout=30) == "succeeded"
+            stopped = await hypernote_api.post(f"{notebook}/runtime/stop", json={})
+            stopped.raise_for_status()
+        return
+    assert await _lab_output(api, await _run_in_lab(api, kernel_id, "print(1)")) == ["1"]
+    if ending == "kernel delete":
+        (await api.delete(f"/api/kernels/{kernel_id}")).raise_for_status()
+    elif ending == "session delete":
+        (await api.delete(f"/api/sessions/{session['id']}")).raise_for_status()
+    while (await api.get(f"/api/kernels/{kernel_id}")).status_code != 404:
+        await asyncio.sleep(0.2)
+
+
+@pytest.mark.parametrize("ending", ["runtime stop", "kernel delete", "session delete", "idle cull"])
+async def test_a_stopped_kernel_leaves_no_threads_in_the_server(tmp_path, ending):
+    options = (
+        ["--MappingKernelManager.cull_idle_timeout=2", "--MappingKernelManager.cull_interval=1"]
+        if ending == "idle cull"
+        else []
+    )
+    with _running_server(tmp_path, *options) as server:
+        process = psutil.Process(server.pid)
+        async with httpx.AsyncClient(
+            base_url=server.base_url, headers=auth_headers(server.token), timeout=30
+        ) as api:
+            await _stop_kernel(server, api, ending)
+            before = process.num_threads()
+
+            await asyncio.gather(*(_stop_kernel(server, api, ending) for _ in range(4)))
+
+            deadline = time.monotonic() + 15
+            while (added := process.num_threads() - before) >= 4:
+                assert time.monotonic() < deadline, f"4 stopped kernels left {added} threads"
+                await asyncio.sleep(0.5)
 
 
 async def test_restart_during_a_job_fails_it_and_frees_the_queue(hypernote_api, jupyter_api):
@@ -1347,3 +1398,43 @@ async def test_a_cell_an_agent_inserted_needs_no_read_before_it_is_fixed(
     assert await asyncio.to_thread(agent.write, "replace", cell_id, "print('fixed')") is None
     fixed = await asyncio.to_thread(agent.run, "exec", path, cell_id, "--brief")
     assert json.loads(fixed.output)["cells"][0]["output_preview"] == "fixed"
+
+
+TEMPORARY_STORE = ["--YDocExtension.ystore_class=jupyter_server_ydoc.stores.TempFileYStore"]
+PROJECT_STORE = ["--YDocExtension.ystore_class=jupyter_server_ydoc.stores.SQLiteYStore"]
+IN_MEMORY_STORE = [*PROJECT_STORE, "--SQLiteYStore.db_path=:memory:"]
+
+
+@pytest.mark.parametrize(
+    ("path", "store_before", "store_after", "history_survives"),
+    [
+        ("restarted.ipynb", TEMPORARY_STORE, TEMPORARY_STORE, False),
+        ("folder/restarted.ipynb", TEMPORARY_STORE, PROJECT_STORE, False),
+        ("restarted.ipynb", IN_MEMORY_STORE, IN_MEMORY_STORE, False),
+        ("restarted.ipynb", PROJECT_STORE, PROJECT_STORE, True),
+    ],
+    ids=["temporary", "temporary then project", "in memory", "project"],
+)
+async def test_a_tab_open_across_a_server_restart_does_not_double_the_cells(
+    tmp_path, path, store_before, store_after, history_survives
+):
+    cell_ids = [f"cell-{number}" for number in range(5)]
+    content = notebook_model(*(code_cell(cell_id, "1") for cell_id in cell_ids))["content"]
+    (tmp_path / path).parent.mkdir(exist_ok=True)
+    (tmp_path / path).write_text(json.dumps(content))
+    with _running_server(tmp_path, *store_before) as server:
+        async with open_lab_tab(server.base_url, server.token, path) as before:
+            assert [cell["id"] for cell in before.notebook.ycells] == cell_ids
+
+    with _running_server(tmp_path, *store_after) as server:
+        async with (
+            open_lab_tab(server.base_url, server.token, path, earlier=before) as reconnected,
+            open_lab_tab(server.base_url, server.token, path) as reloaded,
+        ):
+            assert [str(cell["source"]) for cell in reloaded.notebook.ycells] == ["1"] * 5
+            await reloaded.type_at_end("cell-4", " + 1")
+            texts = {**dict.fromkeys(cell_ids, "1"), "cell-4": "1 + 1"}
+            await _wait_until_saved(server, path, texts)
+            saved = json.loads((tmp_path / path).read_text())["cells"]
+            assert [cell["id"] for cell in saved] == cell_ids
+            assert reconnected.was_rejected is not history_survives
