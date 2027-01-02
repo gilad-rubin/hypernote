@@ -175,3 +175,39 @@ async def test_a_clipped_read_never_counts_as_a_read(ledger: MemoryLedger):
     await ledger.record_cell_read("nb-1", "agent-1", "cell-1", "v2")
     assert await ledger.get_cell_read("nb-1", "agent-1", "cell-1") == "v2"
     assert await ledger.get_cell_read("nb-1", "agent-2", "cell-1") is None
+
+
+async def test_the_least_recently_used_read_is_dropped_past_the_cap():
+    ledger = MemoryLedger(MemoryLedgerPolicy(max_cell_reads=2))
+    await ledger.record_cell_read("nb-1", "agent-1", "old", "v1")
+    await ledger.record_cell_read("nb-1", "agent-1", "older", "v1")
+    assert await ledger.get_cell_read("nb-1", "agent-1", "old") == "v1"
+
+    await ledger.record_cell_read("nb-2", "agent-2", "new", "v1")
+
+    assert await ledger.get_cell_read("nb-1", "agent-1", "older") is None
+    assert await ledger.get_cell_read("nb-1", "agent-1", "old") == "v1"
+    assert await ledger.get_cell_read("nb-2", "agent-2", "new") == "v1"
+
+
+async def test_forgetting_a_cell_drops_what_every_actor_did_with_it_and_nothing_else(
+    ledger: MemoryLedger,
+):
+    cells = [("nb-1", "deleted"), ("nb-1", "kept"), ("nb-2", "deleted")]
+    actors = ["agent-1", "agent-2"]
+    for notebook_id, cell_id in cells:
+        await ledger.update_cell_attribution(
+            notebook_id, cell_id, editor_id="agent-1", editor_type=ActorType.AGENT
+        )
+        for actor_id in actors:
+            await ledger.record_cell_read(notebook_id, actor_id, cell_id, "v1")
+
+    await ledger.forget_cell("nb-1", "deleted")
+
+    for notebook_id, cell_id in cells:
+        is_kept = (notebook_id, cell_id) != ("nb-1", "deleted")
+        attribution = await ledger.get_cell_attribution(notebook_id, cell_id)
+        assert (attribution is not None) is is_kept
+        for actor_id in actors:
+            last_read = await ledger.get_cell_read(notebook_id, actor_id, cell_id)
+            assert last_read == ("v1" if is_kept else None)

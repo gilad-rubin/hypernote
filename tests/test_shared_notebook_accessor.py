@@ -13,8 +13,9 @@ from jupyter_ydoc import YNotebook
 from pycrdt import Array, Doc, Map
 
 from hypernote import observation
-from hypernote.execution_orchestrator import SharedNotebookAccessor
-from hypernote.observation import hash_json, summarize_output
+from hypernote.errors import StaleCellError
+from hypernote.execution_orchestrator import SharedNotebookAccessor, WriteGuard
+from hypernote.observation import hash_json, hash_text, summarize_output
 from tests.helpers import code_cell
 
 
@@ -418,3 +419,57 @@ async def test_an_edit_keeps_what_a_person_types_at_the_same_moment(monkeypatch,
     document.ydoc.apply_update(keystrokes_on_their_way)
 
     assert "# typed" in str(document.ycells[0]["source"])
+
+
+GUARDED_WRITES = {
+    "replace": lambda accessor, cell_id, guard: accessor.replace_cell_source(
+        "demo.ipynb", cell_id, "new", guard=guard
+    ),
+    "delete": lambda accessor, cell_id, guard: accessor.delete_cell(
+        "demo.ipynb", cell_id, guard=guard
+    ),
+    "move": lambda accessor, cell_id, guard: accessor.move_cell(
+        "demo.ipynb", cell_id, after="last", guard=guard
+    ),
+    "clear-outputs": lambda accessor, cell_id, guard: accessor.clear_outputs(
+        "demo.ipynb", cell_id, guard=guard
+    ),
+}
+
+
+@pytest.mark.parametrize("write", GUARDED_WRITES.values(), ids=GUARDED_WRITES)
+async def test_a_write_by_an_actor_that_read_nothing_passes_only_on_an_empty_cell(
+    monkeypatch, write
+):
+    accessor, document = _open_notebook(monkeypatch, "full", "empty", "last")
+    document.ycells[1]["source"].clear()
+    before = document.get()
+
+    with pytest.raises(StaleCellError) as refusal:
+        await write(accessor, "full", WriteGuard("demo.ipynb", "agent", "full", None))
+
+    assert refusal.value.current_source == "source of full"
+    assert document.get() == before
+    await write(accessor, "empty", WriteGuard("demo.ipynb", "agent", "empty", None))
+
+
+@pytest.mark.parametrize("write", GUARDED_WRITES.values(), ids=GUARDED_WRITES)
+async def test_the_text_a_write_expects_wins_over_the_last_read_of_its_actor(monkeypatch, write):
+    accessor, document = _open_notebook(monkeypatch, "a", "last")
+    before = document.get()
+    current, outdated = hash_text("source of a"), hash_text("what the agent read")
+
+    with pytest.raises(StaleCellError):
+        await write(accessor, "a", WriteGuard("demo.ipynb", "agent", "a", current, outdated))
+
+    assert document.get() == before
+    await write(accessor, "a", WriteGuard("demo.ipynb", "agent", "a", None, current))
+
+
+async def test_an_emptied_cell_is_refused_to_an_actor_that_read_its_text(monkeypatch):
+    accessor, document = _open_notebook(monkeypatch, "a")
+    document.ycells[0]["source"].clear()
+    guard = WriteGuard("demo.ipynb", "agent", "a", hash_text("source of a"))
+
+    with pytest.raises(StaleCellError):
+        await accessor.delete_cell("demo.ipynb", "a", guard=guard)

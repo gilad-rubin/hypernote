@@ -202,3 +202,34 @@ async def test_a_cell_that_no_run_writes_to_takes_the_outputs_of_its_file(
     notebook.set(content)
 
     assert notebook.get()["cells"] == content["cells"]
+
+
+@pytest.mark.parametrize("metadata", [{}, {"metadata": None}], ids=["missing", "null"])
+async def test_a_file_whose_cell_has_no_metadata_still_loads_and_runs(notebook, metadata):
+    await _run(notebook, "first")
+    for source in ("2", "3"):
+        content = notebook.get()
+        for cell in content["cells"]:
+            cell.pop("metadata", None)
+            cell.update(metadata, source=source)
+        notebook.set(content)
+
+    await _run(notebook, "second")
+
+    first, second = notebook.get()["cells"]
+    assert (first["source"], second["source"]) == ("3", "3")
+    assert not (first.get("metadata") or {}).get("trusted", False)
+    assert (second["metadata"]["trusted"], second["outputs"]) == (True, [NEW_OUTPUT])
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"), [(YNotebook, "_update_cell"), (actions, "_get_ycell")]
+)
+@pytest.mark.parametrize("changed", [lambda before, after: True, None], ids=["changed", "gone"])
+def test_a_changed_private_method_is_refused_at_startup(
+    notebook, monkeypatch, owner, name, changed
+):
+    monkeypatch.setattr(owner, name, changed)
+
+    with pytest.raises(RuntimeError, match=name):
+        trust_executed_cells(lambda *_: False)

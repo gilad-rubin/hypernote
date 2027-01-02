@@ -119,15 +119,24 @@ class FakeCellHandle:
     def execution_count(self) -> int | None:
         return self._cell.get("execution_count")
 
-    def replace(self, source: str) -> "FakeCellHandle":
+    def replace(self, source: str, *, expected_source_hash: str | None = None) -> "FakeCellHandle":
+        self._notebook.expected_source_hashes.append(expected_source_hash)
         self._cell["source"] = source
         return self
 
-    def delete(self) -> None:
+    def delete(self, *, expected_source_hash: str | None = None) -> None:
+        self._notebook.expected_source_hashes.append(expected_source_hash)
         self._notebook._order.remove(self.id)
         self._notebook._cells.pop(self.id, None)
 
-    def move(self, *, before: str | None = None, after: str | None = None) -> None:
+    def move(
+        self,
+        *,
+        before: str | None = None,
+        after: str | None = None,
+        expected_source_hash: str | None = None,
+    ) -> None:
+        self._notebook.expected_source_hashes.append(expected_source_hash)
         self._notebook._order.remove(self.id)
         if before is not None:
             index = self._notebook._order.index(before)
@@ -138,7 +147,8 @@ class FakeCellHandle:
         else:
             self._notebook._order.append(self.id)
 
-    def clear_outputs(self) -> "FakeCellHandle":
+    def clear_outputs(self, *, expected_source_hash: str | None = None) -> "FakeCellHandle":
+        self._notebook.expected_source_hashes.append(expected_source_hash)
         self._cell["outputs"] = []
         return self
 
@@ -432,7 +442,8 @@ class FakeNotebook:
         self.created_jobs: list[FakeJob] = []
         self.next_job_transitions: list[list[dict]] = []
         self.status_full_args: list[bool] = []
-        self.recorded_reads: list[tuple[list[str], bool]] = []
+        self.recorded_reads: list[dict[str, str | None]] = []
+        self.expected_source_hashes: list[str | None] = []
         self.interrupted = False
         self.restarted = False
 
@@ -473,9 +484,11 @@ class FakeNotebook:
         return FakeNotebookStatus(self, diff=True, full=full)
 
     def _record_reads(
-        self, status: FakeNotebookStatus, cell_ids: list[str], *, full_source: bool
+        self,
+        status: FakeNotebookStatus,  # noqa: ARG002
+        displayed_sources: dict[str, str | None],
     ) -> None:
-        self.recorded_reads.append((cell_ids, full_source))
+        self.recorded_reads.append(displayed_sources)
 
 
 @pytest.fixture
@@ -2297,17 +2310,24 @@ def test_job_await_timeout_surfaces_recovery_hint(runner, fake_notebooks, monkey
     assert "hypernote cat demo.ipynb --no-outputs" in result.output
 
 
+BETA = "if beta:\n    pass"
+
+
 @pytest.mark.parametrize(
     ("command", "recorded"),
     [
-        ("cat", [(["cell-a", "cell-b"], False)]),
-        ("cat --cell cell-b --full", [(["cell-b"], True)]),
+        ("cat", [{"cell-a": "alpha", "cell-b": "if beta: pass"}]),
+        ("cat --cell cell-b --full", [{"cell-b": BETA}]),
+        ("cat --cell cell-b --full --human", [{"cell-b": BETA}]),
         ("cat --output cell-b", []),
         ("cat --mime cell-b", []),
-        ("status", [(["cell-a", "cell-b"], False)]),
-        ("status --query beta", [(["cell-b"], False)]),
+        ("status", [{"cell-a": "alpha", "cell-b": "if beta: pass"}]),
+        ("status --query beta", [{"cell-b": "if beta: pass"}]),
+        ("status --query beta --full --human", [{"cell-b": BETA}]),
+        ("status --query beta --full-output", [{"cell-a": "alpha", "cell-b": BETA}]),
+        ("status --query beta --full-output --human", [{"cell-b": "if beta: pass"}]),
         ("status --brief", []),
-        ("diff --snapshot snap-123 --full", [(["cell-a", "cell-b"], True)]),
+        ("diff --snapshot snap-123 --full", [{"cell-a": "alpha", "cell-b": BETA}]),
         ("diff --snapshot snap-123 --human", []),
         ("exec cell-b", []),
     ],
@@ -2318,10 +2338,46 @@ def test_only_cells_whose_text_a_command_prints_count_as_read(
     monkeypatch.setattr(cli_main, "_stdout_is_tty", lambda: False)
     nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
     nb.cells.insert_code("alpha", id="cell-a")
-    nb.cells.insert_code("beta", id="cell-b")
+    nb.cells.insert_code(BETA, id="cell-b")
     name, *options = command.split()
 
     result = runner.invoke(cli, [name, "demo.ipynb", *options])
 
     assert result.exit_code == 0, result.output
     assert nb.recorded_reads == recorded
+
+
+@pytest.mark.parametrize("command", ["cat", "status"])
+def test_full_human_output_keeps_the_lines_of_a_cell(runner, fake_notebooks, command):
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.cells.insert_code(BETA, id="cell-b")
+
+    full = runner.invoke(cli, [command, "demo.ipynb", "--full", "--human"])
+    preview = runner.invoke(cli, [command, "demo.ipynb", "--human"])
+
+    assert f"  {BETA}\n" in full.output
+    assert "if beta: pass" not in full.output
+    assert "  if beta: pass\n" in preview.output
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ["replace", "demo.ipynb", "a", "-s", "new"],
+        ["move", "demo.ipynb", "a", "--after", "b"],
+        ["clear-outputs", "demo.ipynb", "a"],
+        ["delete", "demo.ipynb", "a"],
+    ],
+    ids=lambda edit: edit[0],
+)
+def test_an_edit_forwards_the_text_it_expects(runner, fake_notebooks, edit):
+    nb = fake_notebooks.setdefault("demo.ipynb", FakeNotebook("demo.ipynb"))
+    nb.cells.insert_code("1", id="a")
+    nb.cells.insert_code("2", id="b")
+
+    for options in (["--expected-source-hash", "abc"], []):
+        if "a" in nb._cells:
+            result = runner.invoke(cli, ["edit", *edit, *options])
+            assert result.exit_code == 0, result.output
+
+    assert nb.expected_source_hashes == (["abc"] if edit[0] == "delete" else ["abc", None])
